@@ -1,6 +1,6 @@
-// ComposeWebSemanticsCompatibilityTest runs 11-12 sequential 100ms real-clock
-// debounce cycles alongside Skia raster frames, which can exceed Mocha's 2000ms default.
+// ComposeWebSemanticsCompatibilityTest runs sequential real-clock debounce cycles
+// and WebGlRecoveryTest runs real 5s watchdog / 5-round WebGL recovery cycles.
 config.client = config.client || {};
 config.client.mocha = Object.assign({}, config.client.mocha, {
-    timeout: 30000,
+    timeout: 60000,
 });

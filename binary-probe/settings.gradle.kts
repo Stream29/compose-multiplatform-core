@@ -5,7 +5,11 @@ pluginManagement {
 }
 
 val pinnedUiWasmVersion = "1.11.1-kodex.f055e1ea6835"
+val defaultPinnedUiTextWasmVersion = "1.11.1-kodex.6e550fd2196e"
 val textForkVersion = providers.gradleProperty("forkTextVersion").orNull
+val pinnedUiTextVersion = providers.gradleProperty("pinnedUiTextVersion")
+    .orElse(defaultPinnedUiTextWasmVersion)
+    .get()
 val uiForkVersion = if (textForkVersion != null) {
     providers.gradleProperty("uiForkVersion").orElse(pinnedUiWasmVersion).get().also {
         check(it == pinnedUiWasmVersion) {
@@ -32,7 +36,9 @@ dependencyResolutionManagement {
                 }
             }
         }
-        if (textForkVersion != null) {
+        val remotePinnedModule = if (textForkVersion != null) "ui-wasm-js" else "ui-text-wasm-js"
+        val remotePinnedVersion = if (textForkVersion != null) pinnedUiWasmVersion else pinnedUiTextVersion
+        if (remotePinnedVersion.contains("-kodex.")) {
             exclusiveContent {
                 forRepository {
                     maven {
@@ -40,7 +46,8 @@ dependencyResolutionManagement {
                         url = uri("https://maven.pkg.github.com/Stream29/Kodex")
                         credentials {
                             username = providers.gradleProperty("gpr.user")
-                                .orElse(providers.environmentVariable("GITHUB_ACTOR")).orNull
+                                .orElse(providers.environmentVariable("GITHUB_ACTOR"))
+                                .orElse("x-access-token").orNull
                             password = providers.gradleProperty("gpr.key")
                                 .orElse(providers.environmentVariable("GITHUB_TOKEN")).orNull
                         }
@@ -50,7 +57,7 @@ dependencyResolutionManagement {
                     }
                 }
                 filter {
-                    includeVersion("org.jetbrains.compose.ui", "ui-wasm-js", pinnedUiWasmVersion)
+                    includeVersion("org.jetbrains.compose.ui", remotePinnedModule, remotePinnedVersion)
                 }
             }
         }

@@ -9,7 +9,11 @@ plugins {
 }
 
 val pinnedUiWasmVersion = "1.11.1-kodex.f055e1ea6835"
+val defaultPinnedUiTextWasmVersion = "1.11.1-kodex.6e550fd2196e"
 val textForkVersion = providers.gradleProperty("forkTextVersion").orNull
+val pinnedUiTextVersion = providers.gradleProperty("pinnedUiTextVersion")
+    .orElse(defaultPinnedUiTextWasmVersion)
+    .get()
 val uiForkVersion = if (textForkVersion != null) {
     providers.gradleProperty("uiForkVersion").orElse(pinnedUiWasmVersion).get().also {
         check(it == pinnedUiWasmVersion) {
@@ -21,11 +25,12 @@ val uiForkVersion = if (textForkVersion != null) {
         .orElse(providers.gradleProperty("forkVersion"))
         .get()
 }
+val resolvedTextWasmVersion = textForkVersion ?: pinnedUiTextVersion
 
 configurations.configureEach {
     resolutionStrategy.force("org.jetbrains.compose.ui:ui-wasm-js:$uiForkVersion")
-    if (textForkVersion != null) {
-        resolutionStrategy.force("org.jetbrains.compose.ui:ui-text-wasm-js:$textForkVersion")
+    if (resolvedTextWasmVersion != "1.11.1") {
+        resolutionStrategy.force("org.jetbrains.compose.ui:ui-text-wasm-js:$resolvedTextWasmVersion")
     }
 }
 
@@ -51,8 +56,11 @@ kotlin {
         }
         wasmJsTest {
             kotlin.srcDir("../src/wasmJsTest/kotlin")
-            if (textForkVersion == null) {
+            if (resolvedTextWasmVersion == "1.11.1") {
                 kotlin.exclude("PreparedTypefaceTest.kt")
+            }
+            if (textForkVersion != null) {
+                kotlin.exclude("WebGlRecoveryTest.kt")
             }
             dependencies { implementation("org.jetbrains.skiko:skiko-js-wasm-runtime:0.144.6") }
         }
@@ -95,7 +103,7 @@ val verifyBinarySelection = tasks.register("verifyBinarySelection") {
     doLast {
         val allowedForkModules = buildSet {
             add("ui-wasm-js")
-            if (textForkVersion != null) add("ui-text-wasm-js")
+            if (resolvedTextWasmVersion.contains("-kodex.")) add("ui-text-wasm-js")
         }
         for (name in listOf("wasmJsCompileClasspath", "wasmJsTestCompileClasspath", "wasmJsTestRuntimeClasspath")) {
             val components = configurations.getByName(name).incoming.resolutionResult.allComponents
@@ -109,15 +117,9 @@ val verifyBinarySelection = tasks.register("verifyBinarySelection") {
             check(components.any {
                 it.group == "org.jetbrains.compose.ui" && it.module == "ui-wasm-js" && it.version == uiForkVersion
             }) { "The immutable ui-wasm-js leaf ($uiForkVersion) was not selected in $name." }
-            if (textForkVersion != null) {
-                check(components.any {
-                    it.group == "org.jetbrains.compose.ui" && it.module == "ui-text-wasm-js" && it.version == textForkVersion
-                }) { "The immutable ui-text-wasm-js leaf ($textForkVersion) was not selected in $name." }
-            } else {
-                check(components.any {
-                    it.group == "org.jetbrains.compose.ui" && it.module == "ui-text-wasm-js" && it.version == "1.11.1"
-                }) { "The ui-text-wasm-js leaf must stay official when forkTextVersion is unset in $name." }
-            }
+            check(components.any {
+                it.group == "org.jetbrains.compose.ui" && it.module == "ui-text-wasm-js" && it.version == resolvedTextWasmVersion
+            }) { "The ui-text-wasm-js leaf ($resolvedTextWasmVersion) was not selected in $name." }
             check(components.none {
                 it.group == "org.jetbrains.compose.ui" &&
                     it.module !in allowedForkModules &&
@@ -125,8 +127,7 @@ val verifyBinarySelection = tasks.register("verifyBinarySelection") {
             }) { "Only the selected Wasm leaves $allowedForkModules may be replaced in $name." }
             println(
                 "$name: official ui:1.11.1 + ui-text:1.11.1 roots, " +
-                    "ui-wasm-js:$uiForkVersion" +
-                    (textForkVersion?.let { ", ui-text-wasm-js:$it" } ?: ""),
+                    "ui-wasm-js:$uiForkVersion, ui-text-wasm-js:$resolvedTextWasmVersion",
             )
         }
     }

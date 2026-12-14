@@ -15,10 +15,15 @@ LEAVES = {
     "ui": {
         "rootModule": "ui",
         "module": "ui-wasm-js",
-        "patchPath": "semantics.patch",
-        "patchSha256": "ce90975d198b6a09e1633edbb0b886cdd805ca63de96038c59064a51d1013982",
-        "patchedSourceSuffix": "/ComposeWebSemanticsListener.kt",
-        "patchedSourceSha256": "ee47fa5d840930be2b3bc9ef30293caa774a872d930c4eb9c9a4496b667f84df",
+        "patches": (
+            ("semantics.patch", "ce90975d198b6a09e1633edbb0b886cdd805ca63de96038c59064a51d1013982"),
+            ("webgl-recovery.patch", "fbb9576972af1adae40dcf145705c53d76c4d1212585592ce298bc3cd0afb601"),
+        ),
+        "patchedSources": (
+            ("/ComposeWebSemanticsListener.kt", "ee47fa5d840930be2b3bc9ef30293caa774a872d930c4eb9c9a4496b667f84df"),
+            ("/ComposeWindowInternal.web.kt", "8c53fd8460dd267455b6c18979b76cfff270c3d97f61b58eb3e390422b65ed05"),
+            ("/WebDragAndDropManager.kt", "dba2ca460e2562fdb3d24ca9cc35cc6ea94ff541c30615d105fedcd0b9713904"),
+        ),
         "noticeDir": "META-INF/androidx/compose/ui/ui",
         "klibUniqueName": "org.jetbrains.compose.ui:ui",
         "hasKotlinResources": True,
@@ -27,10 +32,12 @@ LEAVES = {
     "ui-text": {
         "rootModule": "ui-text",
         "module": "ui-text-wasm-js",
-        "patchPath": "ui-text/prepared-typeface.patch",
-        "patchSha256": "14c193557f17e5c03d6b2ddac762043ed4d4665faeb3bf3f16121d750870a58c",
-        "patchedSourceSuffix": "/PlatformFont.skiko.kt",
-        "patchedSourceSha256": "e6c19a74481fdbb036193703fcee0b2b6c8034a195d57a37cf4153f760e6122e",
+        "patches": (
+            ("ui-text/prepared-typeface.patch", "14c193557f17e5c03d6b2ddac762043ed4d4665faeb3bf3f16121d750870a58c"),
+        ),
+        "patchedSources": (
+            ("/PlatformFont.skiko.kt", "e6c19a74481fdbb036193703fcee0b2b6c8034a195d57a37cf4153f760e6122e"),
+        ),
         "noticeDir": "META-INF/androidx/compose/ui/ui-text",
         "klibUniqueName": "org.jetbrains.compose.ui:ui-text",
         "hasKotlinResources": False,
@@ -75,7 +82,17 @@ def prepare(root, leaf, version):
     require(not subprocess.check_output(
         ["git", "status", "--porcelain", "--untracked-files=normal"], cwd=root,
     ), "Producer must be clean")
-    require(sha((root / spec["patchPath"]).read_bytes()) == spec["patchSha256"], "Patch identity changed")
+    patch_digests = {}
+    for patch_path, expected_sha in spec["patches"]:
+        actual_sha = sha((root / patch_path).read_bytes())
+        require(actual_sha == expected_sha, f"Patch identity changed: {patch_path}")
+        patch_digests[patch_path] = actual_sha
+    if len(spec["patches"]) == 1:
+        combined_patch_sha = spec["patches"][0][1]
+    else:
+        combined_patch_sha = sha(
+            "".join(f"{patch_digests[p]}  {p}\n" for p in sorted(patch_digests)).encode("utf-8")
+        )
 
     base = Path(*GROUP.split(".")) / module / version
     source = root / "build/fork-staging" / base
@@ -152,11 +169,15 @@ def prepare(root, leaf, version):
         require(re.search(r"(?m)^builtins_platform=WASM$", manifest) is not None, "Not a Wasm KLIB")
 
     with zipfile.ZipFile(source / f"{stem}-sources.jar") as sources:
-        matched = [n for n in sources.namelist() if n.endswith(spec["patchedSourceSuffix"])]
-        require(len(matched) == 1 and sha(sources.read(matched[0])) == spec["patchedSourceSha256"],
-                "Published patched source differs from the reviewed repair")
+        names_in_jar = sources.namelist()
+        for suffix, expected_sha in spec["patchedSources"]:
+            matched = [n for n in names_in_jar if n.endswith(suffix)]
+            require(
+                len(matched) == 1 and sha(sources.read(matched[0])) == expected_sha,
+                f"Published patched source differs from the reviewed repair: {suffix}",
+            )
         for name in ("LICENSE.txt", "KODEX-NOTICE.md"):
-            require(f"{spec['noticeDir']}/{name}" in sources.namelist(),
+            require(f"{spec['noticeDir']}/{name}" in names_in_jar,
                     "Missing license or modification notice")
 
     payload[f"{stem}.module"] = encode_module(doc)
@@ -177,7 +198,8 @@ def prepare(root, leaf, version):
         "commit": commit,
         "tree": tree,
         "version": version,
-        "patchSha256": spec["patchSha256"],
+        "patchSha256": combined_patch_sha,
+        "patches": patch_digests,
         "payloadSha256": canonical_payload_sha256(files_metadata),
         "files": files_metadata,
     }

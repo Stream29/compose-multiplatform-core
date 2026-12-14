@@ -1,0 +1,1367 @@
+--- upstream/webMain/androidx/compose/ui/window/ComposeWindowInternal.web.kt
++++ patched/webMain/androidx/compose/ui/window/ComposeWindowInternal.web.kt
+@@ -84,13 +84,18 @@
+ import androidx.lifecycle.Lifecycle
+ import androidx.lifecycle.enableSavedStateHandles
+ import kotlin.js.ExperimentalWasmJsInterop
++import kotlin.js.JsAny
+ import kotlin.js.JsArray
+ import kotlin.js.js
+ import kotlin.js.toInt
+ import kotlin.js.toList
+ import kotlin.math.absoluteValue
++import kotlin.math.ceil
++import kotlin.math.max
++import kotlin.math.min
+ import kotlinx.browser.document
+ import kotlinx.browser.window
++import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.MainScope
+ import kotlinx.coroutines.channels.Channel
+@@ -98,10 +103,10 @@
+ import kotlinx.coroutines.coroutineScope
+ import kotlinx.coroutines.flow.Flow
+ import kotlinx.coroutines.flow.receiveAsFlow
++import org.jetbrains.skia.Canvas as SkiaCanvas
+ import org.jetbrains.skiko.SkiaLayer
+ import org.jetbrains.skiko.SkikoRenderDelegate
+ import org.jetbrains.skiko.hostOs
+-import org.w3c.dom.AddEventListenerOptions
+ import org.w3c.dom.DocumentReadyState
+ import org.w3c.dom.Element
+ import org.w3c.dom.HTMLCanvasElement
+@@ -109,7 +114,6 @@
+ import org.w3c.dom.HTMLElement
+ import org.w3c.dom.HTMLTextAreaElement
+ import org.w3c.dom.LOADING
+-import org.w3c.dom.MediaQueryListEvent
+ import org.w3c.dom.Node
+ import org.w3c.dom.TouchEvent
+ import org.w3c.dom.events.Event
+@@ -120,14 +124,56 @@
+ import org.w3c.dom.events.WheelEvent
+ import org.w3c.dom.pointerevents.PointerEvent
+ 
+-private val actualDensity
+-    get() = window.devicePixelRatio
++private val actualDensity: Double
++    get() = readWindowDevicePixelRatio()
++
++private const val RECOVERY_BUDGET_MS: Double = 5_000.0
++private const val RECOVERY_POLL_INTERVAL_MS: Double = 250.0
++
++internal enum class WebGlSurfaceState {
++    Detached,
++    Ready,
++    ContextLost,
++    Restoring,
++    Unrecoverable,
++    Disposed,
++}
++
++private enum class RecoveryCycleKind {
++    ContextLoss,
++    ForegroundRedraw,
++}
++
++private enum class ContextHealth {
++    Healthy,
++    Lost,
++    Unavailable,
++}
++
++private data class PendingSurfaceBox(
++    val cssSize: DpSize,
++    val dpr: Float,
++)
++
++private class RecoveryCycle(
++    var kind: RecoveryCycleKind,
++    var elapsedEligibleMs: Double = 0.0,
++    var eligibleSegmentStartMs: Double? = null,
++    var awaitingRender: Boolean = false,
++    var awaitingConfirm: Boolean = false,
++    var targetRenderSeq: Long = 0L,
++    var timeoutHandle: Int? = null,
++)
+ 
+ internal interface ComposeWindowState {
+     fun init() {}
+     fun sizeFlow(): Flow<IntSize>
+ 
+     val globalEvents: EventTargetListener
++
++    fun currentSizeOrNull(): IntSize? = null
++
++    fun isContainerConnected(): Boolean = true
+ 
+     fun dispose() {
+         globalEvents.dispose()
+@@ -141,20 +187,42 @@
+ 
+ internal class DefaultWindowState(private val viewportContainer: Element) : ComposeWindowState {
+     private val channel = Channel<IntSize>(CONFLATED)
++    private var resizeObserver: JsAny? = null
++    private var mediaCleanup: JsAny? = null
++    private var disposed = false
+ 
+     override val globalEvents = EventTargetListener(window)
+ 
+     override fun init() {
++        if (disposed) return
+ 
+         globalEvents.addDisposableEvent("resize") {
+-            channel.trySend(getParentContainerBox())
++            if (!disposed) channel.trySend(getParentContainerBox())
++        }
++
++        resizeObserver = observeElementResize(viewportContainer) {
++            if (!disposed) channel.trySend(getParentContainerBox())
+         }
+ 
+         initMediaEventListener {
+-            channel.trySend(getParentContainerBox())
++            if (!disposed) channel.trySend(getParentContainerBox())
+         }
+ 
+         channel.trySend(getParentContainerBox())
++    }
++
++    override fun currentSizeOrNull(): IntSize = getParentContainerBox()
++
++    override fun isContainerConnected(): Boolean = isNodeConnected(viewportContainer)
++
++    override fun dispose() {
++        if (disposed) return
++        disposed = true
++        resizeObserver?.let(::disconnectResizeObserver)
++        resizeObserver = null
++        mediaCleanup?.let(::invokeJsCleanup)
++        mediaCleanup = null
++        globalEvents.dispose()
+     }
+ 
+     private fun getParentContainerBox(): IntSize {
+@@ -162,15 +230,18 @@
+     }
+ 
+     private fun initMediaEventListener(handler: (Double) -> Unit) {
++        if (disposed) return
++        mediaCleanup?.let(::invokeJsCleanup)
++        mediaCleanup = null
+         val contentScale = actualDensity
+-        window.matchMedia("(resolution: ${contentScale}dppx)")
+-            .addEventListener("change", { evt ->
+-                evt as MediaQueryListEvent
+-                if (!evt.matches) {
+-                    handler(contentScale)
+-                }
+-                initMediaEventListener(handler)
+-            }, AddEventListenerOptions(capture = true, once = true))
++        if (!contentScale.isFinite() || contentScale <= 0.0) return
++        mediaCleanup = registerRevocableMediaChange("(resolution: ${contentScale}dppx)") { matches ->
++            if (disposed) return@registerRevocableMediaChange
++            if (!matches) {
++                handler(contentScale)
++            }
++            initMediaEventListener(handler)
++        }
+     }
+ 
+     override fun sizeFlow() = channel.receiveAsFlow()
+@@ -185,16 +256,80 @@
+     private val a11yContainerElement: HTMLDivElement?,
+     private val configuration: ComposeViewportConfiguration,
+     content: @Composable () -> Unit,
+-    private val state: ComposeWindowState
++    private val state: ComposeWindowState,
++    private val attachLayer: (SkiaLayer, HTMLCanvasElement) -> Unit = { layer, target ->
++        layer.attachTo(target)
++    },
+ ) {
+     private var isDisposed = false
+ 
+     private var actualActivePointerButtons: PointerButtons? = null
+ 
+-    private val density: Density = Density(
+-        density = actualDensity.toFloat(),
+-        fontScale = 1f
+-    )
++    private var density: Density = initialWindowDensity()
++
++    // Fourth plane G = (q, g, p, a, d, f, e_rec) for WebGL surface recovery and redraw.
++    private var surfaceState: WebGlSurfaceState = WebGlSurfaceState.Detached
++    private var surfaceGeneration: Long = 0L
++    private var hasInitialBox: Boolean = false
++    private var pendingBox: PendingSurfaceBox? = null
++    private var attachedBox: PendingSurfaceBox? = null
++    private var dirty: Boolean = false
++    private var oldFramePending: Boolean = false
++    private var inRenderDelegate: Boolean = false
++    private var postFrameSwapScheduled: Boolean = false
++    private var isAttaching: Boolean = false
++    private var swapTaskSeq: Long = 0L
++    private var swapTaskHandle: Int? = null
++    private var barrierRafSeq: Long = 0L
++    private var barrierRafId: Int? = null
++    private var confirmRafSeq: Long = 0L
++    private var confirmRafId: Int? = null
++    private var pageHiddenByPageHide: Boolean = false
++    private var lastEligible: Boolean = false
++    private var webGlContext: JsAny? = null
++    private var hasAttachedOnce: Boolean = false
++    private var pendingRestoreEpochActive: Boolean = false
++    private var unrecoverableNotified: Boolean = false
++    private var recoveryCycle: RecoveryCycle? = null
++    private var renderCompletionSeq: Long = 0L
++    private var _attachAttemptCount: Int = 0
++    private var _renderDelegateEntryCount: Int = 0
++    private var _sceneRenderCount: Int = 0
++
++    @VisibleForTesting
++    internal val currentSurfaceState: WebGlSurfaceState
++        get() = surfaceState
++
++    @VisibleForTesting
++    internal val currentSurfaceGeneration: Long
++        get() = surfaceGeneration
++
++    @VisibleForTesting
++    internal val currentDensity: Density
++        get() = density
++
++    @VisibleForTesting
++    internal val attachAttemptCount: Int
++        get() = _attachAttemptCount
++
++    @VisibleForTesting
++    internal val renderDelegateEntryCount: Int
++        get() = _renderDelegateEntryCount
++
++    @VisibleForTesting
++    internal val sceneRenderCount: Int
++        get() = _sceneRenderCount
++
++    @VisibleForTesting
++    internal val cachedWebGlContext: JsAny?
++        get() = webGlContext
++
++    @VisibleForTesting
++    internal val hasActiveRecoveryCycle: Boolean
++        get() = recoveryCycle != null
++
++    @VisibleForTesting
++    internal var onFrameFlushedMicrotask: ((Long, Long) -> Unit)? = null
+ 
+     private val _windowInfo = WindowInfoImpl().apply {
+         isWindowFocused = true
+@@ -206,6 +341,8 @@
+     private val navigationEventInput = BackNavigationEventInput()
+ 
+     private val canvasEvents = EventTargetListener(canvas)
++
++    private val documentEvents = EventTargetListener(document)
+ 
+     private var keyboardModeState: KeyboardModeState = KeyboardModeState.Hardware
+ 
+@@ -221,7 +358,7 @@
+             override val inputModeManager: InputModeManager = DefaultInputModeManager()
+ 
+             override val dragAndDropManager: PlatformDragAndDropManager = object :
+-                WebDragAndDropManager(rootNode, canvasEvents, state.globalEvents, density) {
++                WebDragAndDropManager(rootNode, canvasEvents, state.globalEvents, { density }) {
+                 override val rootDragAndDropNode: ComposeSceneDragAndDropNode
+                     get() = scene.rootDragAndDropNode
+             }
+@@ -242,6 +379,7 @@
+                 // Window Rect == Canvas Rect, although a canvas might take only a portion of the browser's
+                 // viewport: Window Rect > Canvas Rect.
+                 // Update this implementation when implementing https://youtrack.jetbrains.com/issue/CMP-8359
++                // The implementation will have to rely on the <canvas> of a particular layer.
+                 return super.convertWindowToLocalPosition(positionInWindow)
+             }
+ 
+@@ -312,8 +450,8 @@
+         }
+ 
+     private val skiaLayer: SkiaLayer = SkiaLayer().apply {
+-        renderDelegate = SkikoRenderDelegate { canvas, _, _, nanoTime ->
+-            scene.render(canvas.asComposeCanvas(), nanoTime)
++        renderDelegate = SkikoRenderDelegate { skiaCanvas, _, _, nanoTime ->
++            onSkikoRenderFrame(skiaCanvas, nanoTime)
+         }
+     }
+ 
+@@ -321,7 +459,7 @@
+         coroutineContext = Dispatchers.Main,
+         platformContext = platformContext,
+         density = density,
+-        invalidate = skiaLayer::needRender,
++        invalidate = ::onSceneInvalidate,
+     )
+ 
+     private val systemThemeObserver = getSystemThemeObserver()
+@@ -371,6 +509,50 @@
+     }
+ 
+     private fun initEvents(canvas: HTMLCanvasElement) {
++        canvasEvents.addDisposableEvent("webglcontextlost", passive = false) { event ->
++            event.preventDefault()
++            if (isDisposed || surfaceState == WebGlSurfaceState.Unrecoverable || surfaceState == WebGlSurfaceState.Disposed) {
++                return@addDisposableEvent
++            }
++            onContextLostDetected()
++        }
++
++        canvasEvents.addDisposableEvent("webglcontextrestored", passive = false) { _ ->
++            if (isDisposed || surfaceState == WebGlSurfaceState.Unrecoverable || surfaceState == WebGlSurfaceState.Disposed) {
++                return@addDisposableEvent
++            }
++            onContextRestoredEvent()
++        }
++
++        documentEvents.addDisposableEvent("visibilitychange") { _ ->
++            if (isDisposed) return@addDisposableEvent
++            val visible = documentIsVisible()
++            archComponentsOwner.lifecycle.handleLifecycleEvent(
++                if (visible) Lifecycle.Event.ON_START
++                else Lifecycle.Event.ON_STOP
++            )
++            if (visible) {
++                onForegroundWake()
++            } else {
++                dirty = true
++                lastEligible = false
++                onEligibilityLost()
++            }
++        }
++
++        state.globalEvents.addDisposableEvent("pagehide") { _ ->
++            if (isDisposed) return@addDisposableEvent
++            pageHiddenByPageHide = true
++            dirty = true
++            lastEligible = false
++            onEligibilityLost()
++        }
++
++        state.globalEvents.addDisposableEvent("pageshow") { _ ->
++            if (isDisposed) return@addDisposableEvent
++            pageHiddenByPageHide = false
++            onForegroundWake()
++        }
+ 
+         listOf(
+             "pointerenter",
+@@ -404,9 +586,9 @@
+             onWheelEvent(event)
+         }
+ 
+-        canvas.addEventListener("contextmenu", { event ->
++        canvasEvents.addDisposableEvent("contextmenu", passive = false) { event ->
+             event.preventDefault()
+-        })
++        }
+ 
+         addTypedEvent<KeyboardEvent>("keydown") { event ->
+             processKeyboardEvent(event)
+@@ -416,11 +598,11 @@
+             processKeyboardEvent(event)
+         }
+ 
+-        addTypedEvent<FocusEvent>("focus") { event ->
++        addTypedEvent<FocusEvent>("focus") { _ ->
+             canvasFocused = true
+         }
+ 
+-        addTypedEvent<FocusEvent>("blur") { event ->
++        addTypedEvent<FocusEvent>("blur") { _ ->
+             canvasFocused = false
+         }
+ 
+@@ -430,13 +612,6 @@
+ 
+         state.globalEvents.addDisposableEvent("blur") {
+             archComponentsOwner.lifecycle.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
+-        }
+-
+-        state.globalEvents.addDisposableEvent("visibilitychange") { event ->
+-            archComponentsOwner.lifecycle.handleLifecycleEvent(
+-                if (documentIsVisible()) Lifecycle.Event.ON_START
+-                else Lifecycle.Event.ON_STOP
+-            )
+         }
+     }
+ 
+@@ -485,29 +660,816 @@
+             .navigationEventDispatcher.addInput(navigationEventInput)
+     }
+ 
++    private fun isBoxPositive(box: PendingSurfaceBox): Boolean {
++        val w = box.cssSize.width.value
++        val h = box.cssSize.height.value
++        val dpr = box.dpr
++        if (!w.isFinite() || !h.isFinite() || w <= 0f || h <= 0f) return false
++        if (!dpr.isFinite() || dpr <= 0f) return false
++        val px = box.cssSize.toSize(Density(dpr, 1f)).toIntSize()
++        return px.width > 0 && px.height > 0
++    }
++
++    private fun isVisibleAndActive(): Boolean = documentIsVisible() && !pageHiddenByPageHide
++
++    private fun isEligible(): Boolean {
++        if (isDisposed) return false
++        if (!isVisibleAndActive()) return false
++        if (!state.isContainerConnected() || !isNodeConnected(canvas)) return false
++        val box = pendingBox ?: return false
++        return isBoxPositive(box)
++    }
++
++    private fun currentDprFloat(): Float {
++        val raw = actualDensity
++        return if (raw.isFinite() && raw > 0.0) raw.toFloat() else 0f
++    }
++
++    private fun resampleFromStateIfAvailable() {
++        val dpr = currentDprFloat()
++        val liveSize = state.currentSizeOrNull()
++        if (liveSize != null) {
++            hasInitialBox = true
++            pendingBox = PendingSurfaceBox(
++                cssSize = DpSize(liveSize.width.dp, liveSize.height.dp),
++                dpr = dpr,
++            )
++        } else {
++            val existing = pendingBox
++            if (existing != null) {
++                pendingBox = existing.copy(dpr = dpr)
++            }
++        }
++    }
++
++    private fun probeContextHealth(): ContextHealth {
++        val ctx = webGlContext ?: return ContextHealth.Unavailable
++        return try {
++            if (!hasIsContextLostMethod(ctx)) {
++                ContextHealth.Unavailable
++            } else if (invokeIsContextLost(ctx)) {
++                ContextHealth.Lost
++            } else {
++                ContextHealth.Healthy
++            }
++        } catch (t: Throwable) {
++            if (t is CancellationException) throw t
++            ContextHealth.Lost
++        }
++    }
++
++    private fun settleRecoveryBudget(nowMs: Double, eligibleNow: Boolean) {
++        val cycle = recoveryCycle ?: return
++        val segmentStart = cycle.eligibleSegmentStartMs
++        if (segmentStart != null) {
++            cycle.elapsedEligibleMs += max(0.0, nowMs - segmentStart)
++        }
++        cycle.eligibleSegmentStartMs = if (eligibleNow) nowMs else null
++    }
++
++    private fun remainingRecoveryBudgetMs(nowMs: Double): Double {
++        val cycle = recoveryCycle ?: return RECOVERY_BUDGET_MS
++        val inFlight = cycle.eligibleSegmentStartMs?.let { max(0.0, nowMs - it) } ?: 0.0
++        return RECOVERY_BUDGET_MS - (cycle.elapsedEligibleMs + inFlight)
++    }
++
++    private fun cancelRecoveryTimer() {
++        val cycle = recoveryCycle ?: return
++        cycle.timeoutHandle?.let(::cancelTimeoutMs)
++        cycle.timeoutHandle = null
++    }
++
++    private fun clearRecoveryCycle() {
++        cancelRecoveryTimer()
++        cancelConfirmRaf()
++        recoveryCycle = null
++    }
++
++    private fun ensureRecoveryCycle(kind: RecoveryCycleKind, eligibleNow: Boolean): RecoveryCycle {
++        val nowMs = monotonicNowMs()
++        val existing = recoveryCycle
++        if (existing != null) {
++            if (kind == RecoveryCycleKind.ContextLoss) {
++                existing.kind = RecoveryCycleKind.ContextLoss
++            }
++            if (eligibleNow && existing.eligibleSegmentStartMs == null) {
++                existing.eligibleSegmentStartMs = nowMs
++            } else if (!eligibleNow) {
++                settleRecoveryBudget(nowMs, eligibleNow = false)
++            }
++            return existing
++        }
++        val created = RecoveryCycle(
++            kind = kind,
++            elapsedEligibleMs = 0.0,
++            eligibleSegmentStartMs = if (eligibleNow) nowMs else null,
++        )
++        recoveryCycle = created
++        return created
++    }
++
++    private fun scheduleRecoveryTimerIfNeeded() {
++        val cycle = recoveryCycle ?: return
++        if (isDisposed || surfaceState == WebGlSurfaceState.Unrecoverable || surfaceState == WebGlSurfaceState.Disposed) {
++            clearRecoveryCycle()
++            return
++        }
++        val eligibleNow = isEligible()
++        val nowMs = monotonicNowMs()
++        settleRecoveryBudget(nowMs, eligibleNow)
++        if (!eligibleNow) {
++            cancelRecoveryTimer()
++            return
++        }
++        val remaining = remainingRecoveryBudgetMs(nowMs)
++        if (remaining <= 0.0) {
++            onRecoveryBudgetExhausted(cycle)
++            return
++        }
++        if (cycle.timeoutHandle != null) return
++        val delayMs = max(1, ceil(min(RECOVERY_POLL_INTERVAL_MS, remaining)).toInt())
++        cycle.timeoutHandle = scheduleTimeoutMs(delayMs) {
++            onRecoveryTimerFired(cycle)
++        }
++    }
++
++    private fun onRecoveryBudgetExhausted(cycle: RecoveryCycle) {
++        val reason = when {
++            surfaceState == WebGlSurfaceState.ContextLost || surfaceState == WebGlSurfaceState.Restoring -> "context-timeout"
++            cycle.kind == RecoveryCycleKind.ContextLoss && surfaceState != WebGlSurfaceState.Ready -> "context-timeout"
++            else -> "frame-timeout"
++        }
++        enterUnrecoverable(reason)
++    }
++
++    private fun onRecoveryTimerFired(cycle: RecoveryCycle) {
++        if (recoveryCycle !== cycle) return
++        cycle.timeoutHandle = null
++        if (isDisposed || surfaceState == WebGlSurfaceState.Unrecoverable || surfaceState == WebGlSurfaceState.Disposed) {
++            clearRecoveryCycle()
++            return
++        }
++        resampleFromStateIfAvailable()
++        val eligibleNow = isEligible()
++        lastEligible = eligibleNow
++        val nowMs = monotonicNowMs()
++        settleRecoveryBudget(nowMs, eligibleNow)
++        if (!eligibleNow) {
++            onEligibilityLost()
++            return
++        }
++        val remaining = remainingRecoveryBudgetMs(nowMs)
++        if (remaining <= 0.0) {
++            onRecoveryBudgetExhausted(cycle)
++            return
++        }
++        when (surfaceState) {
++            WebGlSurfaceState.ContextLost -> {
++                if (probeContextHealth() == ContextHealth.Healthy) {
++                    beginRestoringFromLoss()
++                } else {
++                    scheduleRecoveryTimerIfNeeded()
++                }
++            }
++            WebGlSurfaceState.Restoring -> {
++                if (probeContextHealth() != ContextHealth.Healthy) {
++                    onContextLostDetected()
++                } else {
++                    if (barrierRafId == null) {
++                        scheduleBarrierRaf()
++                    }
++                    scheduleRecoveryTimerIfNeeded()
++                }
++            }
++            WebGlSurfaceState.Ready -> {
++                if (hasAttachedOnce && probeContextHealth() != ContextHealth.Healthy) {
++                    onContextLostDetected()
++                    return
++                }
++                if (cycle.awaitingRender || cycle.awaitingConfirm) {
++                    if (cycle.awaitingRender && !oldFramePending && !postFrameSwapScheduled && !inRenderDelegate) {
++                        requestRenderGuarded()
++                    } else if (!cycle.awaitingRender && cycle.awaitingConfirm && confirmRafId == null) {
++                        scheduleConfirmRaf()
++                    }
++                    scheduleRecoveryTimerIfNeeded()
++                } else {
++                    clearRecoveryCycle()
++                }
++            }
++            else -> Unit
++        }
++    }
++
++    private fun armCycleForTargetRender(kind: RecoveryCycleKind) {
++        val eligibleNow = isEligible()
++        val cycle = ensureRecoveryCycle(kind, eligibleNow)
++        cancelConfirmRaf()
++        cycle.awaitingRender = true
++        cycle.awaitingConfirm = true
++        cycle.targetRenderSeq = renderCompletionSeq
++        scheduleRecoveryTimerIfNeeded()
++    }
++
++    private fun cancelSwapTask() {
++        swapTaskSeq++
++        swapTaskHandle?.let(::cancelMacrotask)
++        swapTaskHandle = null
++    }
++
++    private fun scheduleSwapTask() {
++        if (isDisposed || surfaceState != WebGlSurfaceState.Ready) return
++        if (swapTaskHandle != null) return
++        val seq = ++swapTaskSeq
++        swapTaskHandle = scheduleMacrotask {
++            executeSwapTask(seq)
++        }
++    }
++
++    private fun executeSwapTask(seq: Long) {
++        if (seq != swapTaskSeq) return
++        swapTaskHandle = null
++        if (isDisposed || surfaceState != WebGlSurfaceState.Ready) {
++            postFrameSwapScheduled = false
++            return
++        }
++        resampleFromStateIfAvailable()
++        val eligibleNow = isEligible()
++        lastEligible = eligibleNow
++        if (!eligibleNow) {
++            postFrameSwapScheduled = false
++            dirty = true
++            onEligibilityLost()
++            return
++        }
++        if (oldFramePending || inRenderDelegate) {
++            // Frame F has not exited yet; F's finally block will re-schedule after exiting.
++            return
++        }
++        if (hasAttachedOnce && probeContextHealth() != ContextHealth.Healthy) {
++            postFrameSwapScheduled = false
++            onContextLostDetected()
++            return
++        }
++        postFrameSwapScheduled = false
++        val target = pendingBox
++        if (target != null && target != attachedBox) {
++            performAttachAndCommit(isRestore = false)
++        } else if (dirty) {
++            // Rebounded a -> b -> a: avoid redundant attachTo while flushing pending dirty redraw.
++            requestRenderGuarded()
++        }
++    }
++
++    private fun cancelBarrierRaf() {
++        barrierRafSeq++
++        barrierRafId?.let(::cancelAnimationFrameId)
++        barrierRafId = null
++    }
++
++    private fun scheduleBarrierRaf() {
++        if (isDisposed || surfaceState != WebGlSurfaceState.Restoring) return
++        cancelBarrierRaf()
++        val seq = ++barrierRafSeq
++        val expectedGen = surfaceGeneration
++        barrierRafId = scheduleAnimationFrame {
++            executeBarrierRaf(seq, expectedGen)
++        }
++    }
++
++    private fun executeBarrierRaf(seq: Long, expectedGen: Long) {
++        if (seq != barrierRafSeq) return
++        barrierRafId = null
++        // FIFO barrier drained any pre-seal frame F queued on the same window.
++        oldFramePending = false
++        if (isDisposed || surfaceState != WebGlSurfaceState.Restoring || surfaceGeneration != expectedGen) {
++            return
++        }
++        resampleFromStateIfAvailable()
++        val eligibleNow = isEligible()
++        lastEligible = eligibleNow
++        val nowMs = monotonicNowMs()
++        settleRecoveryBudget(nowMs, eligibleNow)
++        if (!eligibleNow) {
++            onEligibilityLost()
++            return
++        }
++        val cycle = recoveryCycle
++        if (cycle != null && remainingRecoveryBudgetMs(nowMs) <= 0.0) {
++            onRecoveryBudgetExhausted(cycle)
++            return
++        }
++        if (hasAttachedOnce && probeContextHealth() != ContextHealth.Healthy) {
++            onContextLostDetected()
++            return
++        }
++        performAttachAndCommit(isRestore = true)
++    }
++
++    private fun cancelConfirmRaf() {
++        confirmRafSeq++
++        confirmRafId?.let(::cancelAnimationFrameId)
++        confirmRafId = null
++    }
++
++    private fun scheduleConfirmRaf() {
++        if (isDisposed || surfaceState != WebGlSurfaceState.Ready) return
++        if (confirmRafId != null) return
++        val seq = ++confirmRafSeq
++        confirmRafId = scheduleAnimationFrame {
++            executeConfirmRaf(seq)
++        }
++    }
++
++    private fun executeConfirmRaf(seq: Long) {
++        if (seq != confirmRafSeq) return
++        confirmRafId = null
++        val cycle = recoveryCycle ?: return
++        if (isDisposed || surfaceState != WebGlSurfaceState.Ready) return
++        val eligibleNow = isEligible()
++        lastEligible = eligibleNow
++        val nowMs = monotonicNowMs()
++        settleRecoveryBudget(nowMs, eligibleNow)
++        if (!eligibleNow) {
++            onEligibilityLost()
++            return
++        }
++        if (remainingRecoveryBudgetMs(nowMs) <= 0.0) {
++            onRecoveryBudgetExhausted(cycle)
++            return
++        }
++        if (hasAttachedOnce && probeContextHealth() != ContextHealth.Healthy) {
++            onContextLostDetected()
++            return
++        }
++        if (!cycle.awaitingRender && cycle.awaitingConfirm) {
++            clearRecoveryCycle()
++        }
++    }
++
++    private fun onEligibilityLost() {
++        dirty = true
++        settleRecoveryBudget(monotonicNowMs(), eligibleNow = false)
++        cancelRecoveryTimer()
++        cancelSwapTask()
++        postFrameSwapScheduled = false
++        cancelBarrierRaf()
++        cancelConfirmRaf()
++    }
++
++    private fun onContextLostDetected() {
++        if (isDisposed || surfaceState == WebGlSurfaceState.Unrecoverable || surfaceState == WebGlSurfaceState.Disposed) {
++            return
++        }
++        pendingRestoreEpochActive = false
++        if (surfaceState == WebGlSurfaceState.ContextLost) {
++            ensureRecoveryCycle(RecoveryCycleKind.ContextLoss, isEligible())
++            scheduleRecoveryTimerIfNeeded()
++            return
++        }
++        surfaceGeneration++
++        cancelSwapTask()
++        postFrameSwapScheduled = false
++        cancelBarrierRaf()
++        cancelConfirmRaf()
++        surfaceState = WebGlSurfaceState.ContextLost
++        attachedBox = null
++        dirty = true
++        ensureRecoveryCycle(RecoveryCycleKind.ContextLoss, isEligible())
++        scheduleRecoveryTimerIfNeeded()
++    }
++
++    private fun beginRestoringFromLoss() {
++        if (isDisposed || surfaceState == WebGlSurfaceState.Unrecoverable || surfaceState == WebGlSurfaceState.Disposed) {
++            return
++        }
++        cancelSwapTask()
++        postFrameSwapScheduled = false
++        cancelBarrierRaf()
++        cancelConfirmRaf()
++        surfaceState = WebGlSurfaceState.Restoring
++        pendingRestoreEpochActive = true
++        attachedBox = null
++        dirty = true
++        val eligibleNow = isEligible()
++        lastEligible = eligibleNow
++        ensureRecoveryCycle(RecoveryCycleKind.ContextLoss, eligibleNow)
++        if (eligibleNow) {
++            scheduleBarrierRaf()
++            scheduleRecoveryTimerIfNeeded()
++        } else {
++            cancelRecoveryTimer()
++        }
++    }
++
++    private fun onContextRestoredEvent() {
++        resampleFromStateIfAvailable()
++        val health = if (hasAttachedOnce) probeContextHealth() else ContextHealth.Healthy
++        if (health != ContextHealth.Healthy) {
++            onContextLostDetected()
++            return
++        }
++        when (surfaceState) {
++            WebGlSurfaceState.ContextLost -> {
++                beginRestoringFromLoss()
++            }
++            WebGlSurfaceState.Restoring -> {
++                // Merge duplicate notifications within the same uncommitted restore obligation.
++                val eligibleNow = isEligible()
++                lastEligible = eligibleNow
++                if (eligibleNow) {
++                    if (barrierRafId == null) scheduleBarrierRaf()
++                    scheduleRecoveryTimerIfNeeded()
++                }
++            }
++            WebGlSurfaceState.Ready -> {
++                // Never swallow a real post-commit webglcontextrestored event.
++                surfaceGeneration++
++                attachedBox = null
++                dirty = true
++                pendingRestoreEpochActive = false
++                cancelSwapTask()
++                postFrameSwapScheduled = false
++                cancelConfirmRaf()
++                val eligibleNow = isEligible()
++                lastEligible = eligibleNow
++                ensureRecoveryCycle(RecoveryCycleKind.ContextLoss, eligibleNow)
++                beginRestoringFromLoss()
++            }
++            WebGlSurfaceState.Detached -> {
++                val eligibleNow = isEligible()
++                lastEligible = eligibleNow
++                if (hasInitialBox && eligibleNow) {
++                    performAttachAndCommit(isRestore = false)
++                }
++            }
++            WebGlSurfaceState.Unrecoverable, WebGlSurfaceState.Disposed -> Unit
++        }
++    }
++
++    private fun onForegroundWake() {
++        if (isDisposed || surfaceState == WebGlSurfaceState.Unrecoverable || surfaceState == WebGlSurfaceState.Disposed) {
++            return
++        }
++        resampleFromStateIfAvailable()
++        val eligibleNow = isEligible()
++        lastEligible = eligibleNow
++        if (!eligibleNow) {
++            dirty = true
++            settleRecoveryBudget(monotonicNowMs(), eligibleNow = false)
++            cancelRecoveryTimer()
++            return
++        }
++        if (surfaceState == WebGlSurfaceState.Detached) {
++            if (hasInitialBox) {
++                performAttachAndCommit(isRestore = false)
++            }
++            return
++        }
++        if (hasAttachedOnce && probeContextHealth() != ContextHealth.Healthy) {
++            onContextLostDetected()
++            return
++        }
++        when (surfaceState) {
++            WebGlSurfaceState.ContextLost, WebGlSurfaceState.Restoring -> {
++                beginRestoringFromLoss()
++            }
++            WebGlSurfaceState.Ready -> {
++                dirty = true
++                val existingCycle = recoveryCycle
++                if (existingCycle != null) {
++                    settleRecoveryBudget(monotonicNowMs(), eligibleNow = true)
++                    if (remainingRecoveryBudgetMs(monotonicNowMs()) <= 0.0) {
++                        onRecoveryBudgetExhausted(existingCycle)
++                        return
++                    }
++                    armCycleForTargetRender(existingCycle.kind)
++                } else {
++                    armCycleForTargetRender(RecoveryCycleKind.ForegroundRedraw)
++                }
++                if (pendingBox != attachedBox) {
++                    postFrameSwapScheduled = true
++                    if (!oldFramePending && !inRenderDelegate) {
++                        scheduleSwapTask()
++                    }
++                } else if (!postFrameSwapScheduled) {
++                    requestRenderGuarded()
++                }
++            }
++            else -> Unit
++        }
++    }
++
++    private fun onSceneInvalidate() {
++        if (isDisposed || surfaceState == WebGlSurfaceState.Unrecoverable || surfaceState == WebGlSurfaceState.Disposed) {
++            return
++        }
++        requestRenderGuarded()
++    }
++
++    private fun requestRenderGuarded() {
++        if (isDisposed || surfaceState == WebGlSurfaceState.Unrecoverable || surfaceState == WebGlSurfaceState.Disposed) {
++            return
++        }
++        if (surfaceState != WebGlSurfaceState.Ready) {
++            dirty = true
++            return
++        }
++        if (!isEligible()) {
++            dirty = true
++            return
++        }
++        if (postFrameSwapScheduled) {
++            dirty = true
++            return
++        }
++        if (hasAttachedOnce && probeContextHealth() != ContextHealth.Healthy) {
++            onContextLostDetected()
++            return
++        }
++        if (inRenderDelegate) {
++            dirty = true
++            return
++        }
++        if (oldFramePending) {
++            return
++        }
++        dirty = false
++        oldFramePending = true
++        try {
++            skiaLayer.needRender()
++        } catch (t: Throwable) {
++            oldFramePending = false
++            if (t is CancellationException) throw t
++            enterUnrecoverable("attach-failed")
++        }
++    }
++
++    private fun onSkikoRenderFrame(skiaCanvas: SkiaCanvas, nanoTime: Long) {
++        _renderDelegateEntryCount++
++        oldFramePending = false
++        inRenderDelegate = true
++        var rendered = false
++        try {
++            if (isDisposed || surfaceState != WebGlSurfaceState.Ready) {
++                return
++            }
++            if (!isEligible()) {
++                dirty = true
++                return
++            }
++            if (hasAttachedOnce && probeContextHealth() != ContextHealth.Healthy) {
++                onContextLostDetected()
++                return
++            }
++            scene.render(skiaCanvas.asComposeCanvas(), nanoTime)
++            _sceneRenderCount++
++            rendered = true
++        } finally {
++            inRenderDelegate = false
++            if (rendered) {
++                val completedGen = surfaceGeneration
++                val completedSeq = ++renderCompletionSeq
++                onFrameFlushedMicrotask?.let { hook ->
++                    enqueueMicrotask { hook(completedGen, completedSeq) }
++                }
++                val cycle = recoveryCycle
++                if (cycle != null && cycle.awaitingRender && completedSeq > cycle.targetRenderSeq) {
++                    val nowMs = monotonicNowMs()
++                    settleRecoveryBudget(nowMs, isEligible())
++                    if (remainingRecoveryBudgetMs(nowMs) <= 0.0) {
++                        onRecoveryBudgetExhausted(cycle)
++                    } else {
++                        cycle.awaitingRender = false
++                        if (cycle.awaitingConfirm && confirmRafId == null) {
++                            scheduleConfirmRaf()
++                        } else if (!cycle.awaitingConfirm) {
++                            clearRecoveryCycle()
++                        }
++                    }
++                }
++            }
++            if (!isDisposed && surfaceState == WebGlSurfaceState.Ready && isEligible()) {
++                if (postFrameSwapScheduled) {
++                    scheduleSwapTask()
++                } else if (dirty && !oldFramePending) {
++                    requestRenderGuarded()
++                }
++            }
++        }
++    }
++
++    private fun performAttachAndCommit(isRestore: Boolean) {
++        if (isDisposed || surfaceState == WebGlSurfaceState.Unrecoverable || surfaceState == WebGlSurfaceState.Disposed) {
++            return
++        }
++        if (isAttaching) {
++            dirty = true
++            return
++        }
++        isAttaching = true
++        try {
++            resampleFromStateIfAvailable()
++            if (isRestore) {
++                val cycle = recoveryCycle
++                if (cycle != null) {
++                    val nowMs = monotonicNowMs()
++                    settleRecoveryBudget(nowMs, isEligible())
++                    if (remainingRecoveryBudgetMs(nowMs) <= 0.0) {
++                        onRecoveryBudgetExhausted(cycle)
++                        return
++                    }
++                }
++            }
++            if (!isEligible()) {
++                dirty = true
++                return
++            }
++            val target = pendingBox ?: return
++            if (!isBoxPositive(target)) {
++                dirty = true
++                return
++            }
++            if (hasAttachedOnce && probeContextHealth() != ContextHealth.Healthy) {
++                onContextLostDetected()
++                return
++            }
++            val nextDensity = Density(density = target.dpr, fontScale = 1f)
++            val sizeInPx = target.cssSize.toSize(nextDensity).toIntSize()
++            if (sizeInPx.width <= 0 || sizeInPx.height <= 0) {
++                dirty = true
++                return
++            }
++
++            surfaceGeneration++
++            density = nextDensity
++            scene.density = nextDensity
++
++            canvas.width = sizeInPx.width
++            canvas.height = sizeInPx.height
++
++            // Scale canvas to allow high DPI rendering as suggested in
++            // https://www.khronos.org/webgl/wiki/HandlingHighDPI.
++            canvas.style.width = "${target.cssSize.width.value}px"
++            canvas.style.height = "${target.cssSize.height.value}px"
++
++            _windowInfo.containerSize = sizeInPx
++            _windowInfo.containerDpSize = target.cssSize
++
++            _attachAttemptCount++
++            attachLayer(skiaLayer, canvas)
++
++            val existingContext = if (hasAttachedOnce && webGlContext != null && !isRestore) {
++                webGlContext
++            } else {
++                getExistingWebGl2Context(canvas)
++            }
++            if (existingContext == null || !hasIsContextLostMethod(existingContext)) {
++                enterUnrecoverable("context-unavailable")
++                return
++            }
++            webGlContext = existingContext
++            hasAttachedOnce = true
++            if (invokeIsContextLost(existingContext)) {
++                enterUnrecoverable(if (isRestore) "attach-failed" else "context-unavailable")
++                return
++            }
++
++            scene.size = sizeInPx
++            attachedBox = target
++            pendingRestoreEpochActive = false
++            surfaceState = WebGlSurfaceState.Ready
++            dirty = false
++
++            if (isRestore) {
++                armCycleForTargetRender(RecoveryCycleKind.ContextLoss)
++            }
++
++            oldFramePending = true
++            skiaLayer.needRender()
++        } catch (t: Throwable) {
++            if (t is CancellationException) throw t
++            enterUnrecoverable("attach-failed")
++            return
++        } finally {
++            isAttaching = false
++        }
++
++        if (!isDisposed && surfaceState == WebGlSurfaceState.Ready && pendingBox != attachedBox && isEligible()) {
++            postFrameSwapScheduled = true
++            if (!oldFramePending && !inRenderDelegate) {
++                scheduleSwapTask()
++            }
++        }
++    }
++
++    private fun enterUnrecoverable(reason: String) {
++        if (surfaceState == WebGlSurfaceState.Unrecoverable || surfaceState == WebGlSurfaceState.Disposed) {
++            return
++        }
++        surfaceState = WebGlSurfaceState.Unrecoverable
++        surfaceGeneration++
++        attachedBox = null
++        pendingRestoreEpochActive = false
++        postFrameSwapScheduled = false
++        cancelSwapTask()
++        cancelBarrierRaf()
++        clearRecoveryCycle()
++        if (!unrecoverableNotified) {
++            unrecoverableNotified = true
++            try {
++                dispatchRendererFailedEvent(canvas, surfaceGeneration.toDouble(), reason)
++            } catch (t: Throwable) {
++                if (t is CancellationException) throw t
++            }
++        }
++    }
++
+     private fun resize(boxSize: DpSize) {
+-        val sizeInPx = boxSize.toSize(density).toIntSize()
+-
+-        canvas.width = sizeInPx.width
+-        canvas.height = sizeInPx.height
+-
+-        // Scale canvas to allow high DPI rendering as suggested in
+-        // https://www.khronos.org/webgl/wiki/HandlingHighDPI.
+-        canvas.style.width = "${boxSize.width.value}px"
+-        canvas.style.height = "${boxSize.height.value}px"
+-
+-        _windowInfo.containerSize = sizeInPx
+-        _windowInfo.containerDpSize = boxSize
+-
+-        // TODO: Align with Container/Mediator architecture
+-        skiaLayer.attachTo(canvas)
+-        scene.size = sizeInPx
+-        skiaLayer.needRender()
++        if (isDisposed) return
++        val dpr = currentDprFloat()
++        hasInitialBox = true
++        pendingBox = PendingSurfaceBox(cssSize = boxSize, dpr = dpr)
++
++        val eligibleNow = isEligible()
++        val wasEligible = lastEligible
++        lastEligible = eligibleNow
++
++        if (wasEligible && !eligibleNow) {
++            onEligibilityLost()
++        } else if (!wasEligible && eligibleNow) {
++            dirty = true
++            val existingCycle = recoveryCycle
++            if (existingCycle != null) {
++                val nowMs = monotonicNowMs()
++                settleRecoveryBudget(nowMs, eligibleNow = true)
++                if (remainingRecoveryBudgetMs(nowMs) <= 0.0) {
++                    onRecoveryBudgetExhausted(existingCycle)
++                    return
++                }
++                if (surfaceState == WebGlSurfaceState.Ready && (existingCycle.awaitingRender || existingCycle.awaitingConfirm)) {
++                    armCycleForTargetRender(existingCycle.kind)
++                } else {
++                    scheduleRecoveryTimerIfNeeded()
++                }
++            }
++        }
++
++        if (surfaceState == WebGlSurfaceState.Unrecoverable || surfaceState == WebGlSurfaceState.Disposed) {
++            return
++        }
++        if (!eligibleNow) {
++            dirty = true
++            return
++        }
++
++        when (surfaceState) {
++            WebGlSurfaceState.Detached -> {
++                performAttachAndCommit(isRestore = false)
++            }
++            WebGlSurfaceState.ContextLost -> {
++                dirty = true
++                scheduleRecoveryTimerIfNeeded()
++            }
++            WebGlSurfaceState.Restoring -> {
++                dirty = true
++                if (barrierRafId == null) {
++                    scheduleBarrierRaf()
++                }
++                scheduleRecoveryTimerIfNeeded()
++            }
++            WebGlSurfaceState.Ready -> {
++                if (hasAttachedOnce && probeContextHealth() != ContextHealth.Healthy) {
++                    onContextLostDetected()
++                    return
++                }
++                if (pendingBox != attachedBox) {
++                    postFrameSwapScheduled = true
++                    if (!oldFramePending && !inRenderDelegate) {
++                        scheduleSwapTask()
++                    }
++                } else if (dirty && !postFrameSwapScheduled) {
++                    requestRenderGuarded()
++                }
++            }
++            WebGlSurfaceState.Unrecoverable, WebGlSurfaceState.Disposed -> Unit
++        }
+     }
+ 
+     // TODO: need to call .dispose() on window close.
+     fun dispose() {
+-        check(!isDisposed)
++        if (isDisposed) return
++        isDisposed = true
++        surfaceState = WebGlSurfaceState.Disposed
++        surfaceGeneration++
++        attachedBox = null
++        pendingRestoreEpochActive = false
++        postFrameSwapScheduled = false
++        cancelSwapTask()
++        cancelBarrierRaf()
++        clearRecoveryCycle()
++        documentEvents.dispose()
++
+         archComponentsOwner.lifecycle.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+         archComponentsOwner.viewModelStore.clear()
+         archComponentsOwner.navigationEventDispatcherOwner
+@@ -521,7 +1483,6 @@
+         // modern browsers supposed to garbage collect all events on the element disposed
+         // but actually we never can be sure dom element was collected in first place
+         canvasEvents.dispose()
+-        isDisposed = true
+     }
+ 
+     private inner class TouchEventWithContainerOffset(
+@@ -734,6 +1695,77 @@
+             y = offsetY.toFloat() * density.density
+         )
+ }
++
++private fun initialWindowDensity(): Density {
++    val dpr = readWindowDevicePixelRatio()
++    return Density(
++        density = if (dpr.isFinite() && dpr > 0.0) dpr.toFloat() else 1f,
++        fontScale = 1f,
++    )
++}
++
++private fun readWindowDevicePixelRatio(): Double = js(
++    "(typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0) ? window.devicePixelRatio : 0"
++)
++
++private fun isNodeConnected(node: Node): Boolean = js("Boolean(node && node.isConnected)")
++
++private fun monotonicNowMs(): Double = js(
++    "(typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : Date.now()"
++)
++
++private fun scheduleMacrotask(callback: () -> Unit): Int = js("window.setTimeout(callback, 0)")
++
++private fun cancelMacrotask(handle: Int): Unit = js("window.clearTimeout(handle)")
++
++private fun scheduleTimeoutMs(delayMs: Int, callback: () -> Unit): Int = js("window.setTimeout(callback, delayMs)")
++
++private fun cancelTimeoutMs(handle: Int): Unit = js("window.clearTimeout(handle)")
++
++private fun scheduleAnimationFrame(callback: () -> Unit): Int = js("window.requestAnimationFrame(() => callback())")
++
++private fun cancelAnimationFrameId(id: Int): Unit = js("window.cancelAnimationFrame(id)")
++
++private fun enqueueMicrotask(callback: () -> Unit): Unit = js("queueMicrotask(callback)")
++
++private fun getExistingWebGl2Context(canvas: HTMLCanvasElement): JsAny? = js("canvas.getContext('webgl2')")
++
++private fun hasIsContextLostMethod(ctx: JsAny): Boolean = js("Boolean(ctx && typeof ctx.isContextLost === 'function')")
++
++private fun invokeIsContextLost(ctx: JsAny): Boolean = js("Boolean(ctx.isContextLost())")
++
++private fun dispatchRendererFailedEvent(canvas: HTMLCanvasElement, generation: Double, reason: String): Unit = js(
++    """canvas.dispatchEvent(new CustomEvent('compose-web-renderer-failed', {
++        bubbles: true,
++        composed: true,
++        detail: { generation: generation, reason: reason }
++    }))"""
++)
++
++private fun observeElementResize(element: Element, onResize: () -> Unit): JsAny? = js(
++    """(typeof ResizeObserver === 'function') ? (() => {
++        const ro = new ResizeObserver(() => onResize());
++        ro.observe(element);
++        return ro;
++    })() : null"""
++)
++
++private fun disconnectResizeObserver(observer: JsAny): Unit = js("{ try { observer.disconnect(); } catch (e) {} }")
++
++private fun registerRevocableMediaChange(query: String, onChange: (Boolean) -> Unit): JsAny? = js(
++    """(() => {
++        if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return null;
++        const mql = window.matchMedia(query);
++        if (!mql || typeof mql.addEventListener !== 'function') return null;
++        const listener = (evt) => onChange(Boolean(evt && evt.matches));
++        mql.addEventListener('change', listener, { capture: true, once: true });
++        return () => {
++            try { mql.removeEventListener('change', listener, { capture: true }); } catch (e) {}
++        };
++    })()"""
++)
++
++private fun invokeJsCleanup(cleanup: JsAny): Unit = js("cleanup()")
+ 
+ //https://developer.mozilla.org/en-US/docs/Web/API/Document/visibilityState
+ private fun documentIsVisible(): Boolean = js("document.visibilityState === 'visible'")
+--- upstream/webMain/androidx/compose/ui/draganddrop/WebDragAndDropManager.kt
++++ patched/webMain/androidx/compose/ui/draganddrop/WebDragAndDropManager.kt
+@@ -40,8 +40,11 @@
+ import org.w3c.dom.HTMLElement
+ import org.w3c.dom.Node
+ 
+-internal abstract class WebDragAndDropManager(private val rootNode: Node, eventListener: EventTargetListener, globalEventsListener: EventTargetListener, private val density: Density) :
++internal abstract class WebDragAndDropManager(private val rootNode: Node, eventListener: EventTargetListener, globalEventsListener: EventTargetListener, private val densityProvider: () -> Density) :
+     PlatformDragAndDropManager {
++    private val density: Density
++        get() = densityProvider()
++
+     override val isRequestDragAndDropTransferRequired: Boolean
+         get() = false
+ 
+@@ -120,7 +123,7 @@
+             previousDragEventIsStart = true
+             event as DragEvent
+ 
+-            val scope = InternalStartTransferScope(density)
++            val scope = InternalStartTransferScope(densityProvider)
+ 
+             if (scope.startTransfer(event)) {
+                 // without setting any kind of data in data transfer Safari on iOS won't proceed with drag action
+@@ -209,7 +212,7 @@
+ }
+ 
+ private class InternalStartTransferScope(
+-    private val density: Density
++    private val densityProvider: () -> Density
+ ) : PlatformDragAndDropSource.StartTransferScope {
+     /**
+      * Context for an ongoing drag session initiated from Compose.
+@@ -231,7 +234,7 @@
+         val canvas = Canvas(imageBitmap)
+         val canvasScope = CanvasDrawScope()
+ 
+-        canvasScope.draw(density, LayoutDirection.Ltr, canvas, decorationSize, drawDragDecoration)
++        canvasScope.draw(densityProvider(), LayoutDirection.Ltr, canvas, decorationSize, drawDragDecoration)
+ 
+         val intArray = IntArray(imageBitmap.width * imageBitmap.height)
+         imageBitmap.readPixels(intArray)
+@@ -247,7 +250,7 @@
+         canvasConverter.width = width
+         canvasConverter.height = height
+ 
+-        val scale = density.density
++        val scale = densityProvider().density
+         require(scale > 0f)
+ 
+         val widthNormalized = (width / scale).toInt()

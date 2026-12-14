@@ -7,16 +7,28 @@
   (upstream tag `v1.11.1`, commit `73ac84978a9e4ddca7e062dc0ee357ad875450fa`,
   tree `7985e1225865abd7591c8de83ba4a2dc7c5d39b8`). Upstream source archive,
   original source file, patch, and patched source hashes are strictly checked:
-  - Root project `:` (`org.jetbrains.compose.ui:ui-wasm-js`): narrow patch
-    `semantics.patch` repairing browser semantics owner reattachment, disabled
-    state, explicit control roles, and checked/selected state (already published
-    and pinned at `1.11.1-kodex.f055e1ea6835`; never republished under new commits
-    when staging `ui-text`).
+  - Root project `:` (`org.jetbrains.compose.ui:ui-wasm-js`): narrow patches
+    `semantics.patch` (repairing browser semantics owner reattachment, disabled
+    state, explicit control roles, and checked/selected state against
+    `ComposeWebSemanticsListener.kt`) and `webgl-recovery.patch` (adding the
+    fourth-plane WebGL surface recovery state machine, dynamic `() -> Density`,
+    single-flight independent-task resize swap, FIFO barrier rAF on
+    `ContextLost -> Restoring`, foreground `document` `visibilitychange`/
+    `pageshow` redraw confirmation, revocable `ResizeObserver`/media listeners,
+    and structured `compose-web-renderer-failed` CustomEvent across
+    `ComposeWindowInternal.web.kt` and `WebDragAndDropManager.kt`). Publishes
+    the exact 5-file closure (`.pom`, `.module`, `.klib`, `-sources.jar`,
+    `-kotlin_resources.kotlin_resources.zip`, with
+    `unique_name=org.jetbrains.compose.ui\:ui` and `-Xklib-relative-path-base`
+    for cross-checkout reproducible KLIBs) and bundles `LICENSE.txt` plus this
+    file as `KODEX-NOTICE.md` under `META-INF/androidx/compose/ui/ui/`.
   - Subproject `:ui-text` (`org.jetbrains.compose.ui:ui-text-wasm-js`): narrow
     patch `ui-text/prepared-typeface.patch` against
     `skikoMain/androidx/compose/ui/text/platform/PlatformFont.skiko.kt` adding
     `PreparedTypeface` and validating non-empty faces and non-blank aliases
-    before registering into `FontCache`. Publishes the exact 4-file closure
+    before registering into `FontCache` (published and pinned at
+    `1.11.1-kodex.6e550fd2196e`; never republished under new commits when
+    staging `ui`). Publishes the exact 4-file closure
     (`.pom`, `.module`, `.klib`, `-sources.jar`, with `unique_name=org.jetbrains.compose.ui\:ui-text`)
     and bundles `LICENSE.txt` plus `ui-text/NOTICE.md` as `KODEX-NOTICE.md` under
     `META-INF/androidx/compose/ui/ui-text/`.
