@@ -183,6 +183,7 @@ kotlin {
             "-Xexpect-actual-classes",
             "-XXLanguage:+AllowAnyAsAnActualTypeForExpectInterface",
             "-XXLanguage:+JsAllowImplementingFunctionInterface",
+            "-Xklib-relative-path-base=${layout.buildDirectory.dir("generated/upstream").get().asFile.absolutePath}",
         )
         optIn.addAll(
             "kotlin.RequiresOptIn", "kotlin.experimental.ExperimentalTypeInference",
