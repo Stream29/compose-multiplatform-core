@@ -1,0 +1,31 @@
+--- upstream/PlatformFont.skiko.kt
++++ patched/PlatformFont.skiko.kt
+@@ -258,6 +258,11 @@
+     return SkiaBackedTypeface(alias, typeface)
+ }
+ 
++// Kodex compatibility: expose pre-parsed Skia typefaces with ordered fallback aliases.
++interface PreparedTypeface : Typeface {
++    fun faces(weight: FontWeight, style: FontStyle): List<Pair<String, SkTypeface>>
++}
++
+ @Suppress("DEPRECATION", "OverridingDeprecatedMember")
+ @Deprecated(
+     "Replaced with PlatformFontLoader during the introduction of async fonts, all usages" +
+@@ -317,6 +322,16 @@
+         fontWeight: FontWeight = FontWeight.Normal,
+         fontStyle: FontStyle = FontStyle.Normal
+     ): FontLoadResult {
++        val prepared = (fontFamily as? LoadedFontFamily)?.typeface as? PreparedTypeface
++        if (prepared != null) {
++            val faces = prepared.faces(fontWeight, fontStyle)
++            require(faces.isNotEmpty())
++            for ((alias, _) in faces) require(alias.isNotBlank())
++            for ((alias, face) in faces) {
++                ensureRegistered(face, alias)
++            }
++            return FontLoadResult(faces.first().second, faces.map { it.first })
++        }
+         val aliases = ensureRegistered(fontFamily)
+         val style = fontStyle.toSkFontStyle().withWeight(fontWeight.weight)
+         return FontLoadResult(fonts.findTypefaces(aliases.toTypedArray(), style).first(), aliases)

@@ -21,10 +21,14 @@ version = providers.gradleProperty("forkVersion").get().also {
 
 // Gradle writes candidates to a task-local repository only. The separate publisher
 // validates the complete payload and refuses an existing or partially uploaded version.
+val requestedTasks = gradle.startParameter.taskNames.toList()
 tasks.withType<org.gradle.api.publish.maven.tasks.AbstractPublishToMaven>().configureEach {
     doFirst {
         check(name == "publishWasmJsPublicationToForkStagingRepository") {
             "Only the Wasm leaf may be staged; use the immutable publisher for remote uploads."
+        }
+        check(requestedTasks.contains(":publishWasmJsPublicationToForkStagingRepository")) {
+            "Stage a single explicit leaf with a project-qualified task (for ui-text, use :ui-text:publishWasmJsPublicationToForkStagingRepository)."
         }
     }
 }

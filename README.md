@@ -1,32 +1,50 @@
-# Compose UI Wasm maintenance
+# Compose UI & UI Text Wasm maintenance
 
-- This standalone producer lives on the `kodex-ui-wasm` branch of
+- This standalone multi-leaf producer lives on the `kodex-ui-wasm` branch of
   [Stream29/compose-multiplatform-core](https://github.com/Stream29/compose-multiplatform-core).
-  Product builds consume its immutable Maven binary, never this source build.
-- It rebuilds only the Wasm UI leaf from the official `1.11.1` source archive.
-  Upstream tag `v1.11.1` is commit `73ac84978a9e4ddca7e062dc0ee357ad875450fa`,
-  tree `7985e1225865abd7591c8de83ba4a2dc7c5d39b8`.
-  Archive, original listener, patch and patched listener hashes are checked.
-- `semantics.patch` repairs browser semantics owner reattachment, disabled state,
-  explicit control roles and checked state. The four regression methods retain
-  the original failing assertions. `LICENSE.txt` is the original upstream license;
-  the sources archive also retains the upstream license and this modification notice.
+  Product builds consume its immutable Maven binaries, never this source build.
+- It rebuilds explicit Wasm leaves from official `1.11.1` upstream source archives
+  (upstream tag `v1.11.1`, commit `73ac84978a9e4ddca7e062dc0ee357ad875450fa`,
+  tree `7985e1225865abd7591c8de83ba4a2dc7c5d39b8`). Upstream source archive,
+  original source file, patch, and patched source hashes are strictly checked:
+  - Root project `:` (`org.jetbrains.compose.ui:ui-wasm-js`): narrow patch
+    `semantics.patch` repairing browser semantics owner reattachment, disabled
+    state, explicit control roles, and checked/selected state (already published
+    and pinned at `1.11.1-kodex.f055e1ea6835`; never republished under new commits
+    when staging `ui-text`).
+  - Subproject `:ui-text` (`org.jetbrains.compose.ui:ui-text-wasm-js`): narrow
+    patch `ui-text/prepared-typeface.patch` against
+    `skikoMain/androidx/compose/ui/text/platform/PlatformFont.skiko.kt` adding
+    `PreparedTypeface` and validating non-empty faces and non-blank aliases
+    before registering into `FontCache`. Publishes the exact 4-file closure
+    (`.pom`, `.module`, `.klib`, `-sources.jar`, with `unique_name=org.jetbrains.compose.ui\:ui-text`)
+    and bundles `LICENSE.txt` plus `ui-text/NOTICE.md` as `KODEX-NOTICE.md` under
+    `META-INF/androidx/compose/ui/ui-text/`.
 - Toolchain: Java 25, Gradle 9.6.1, Kotlin/Compose compiler 2.4.20,
   Compose plugin 1.11.1, source language 2.3 and Skiko 0.144.6.
 - Versions are `1.11.1-kodex.<12-character producer commit>`. No official version
-  is overwritten. Only `org.jetbrains.compose.ui:ui-wasm-js` is published;
-  the root UI, other Compose modules and Native/JVM variants stay official.
+  is overwritten. Official roots (`ui:1.11.1`, `ui-text:1.11.1`), other Compose
+  modules, and Native/JVM variants stay official.
 
 ## Build and verify
 
 - Pass the exact clean source commit's version through `-PforkVersion`.
-- Run `publishWasmJsPublicationToForkStagingRepository`. Gradle may write only
-  this task-local candidate repository; remote and Maven Local publishing are blocked.
-- Normalize and validate the leaf with `python3 publication.py prepare`.
-  The self-contained metadata must not redirect to an unpublished fork root.
-- Run the separate `binary-probe` build against the candidate repository.
-  It resolves the official UI root plus the pinned leaf, executes all four strict
-  browser regressions, checks the selected components and checks fresh Skiko extraction.
-- Verify the product's optimized Wasm and browser acceptance before publication.
-  The immutable publisher preflights every payload, rejects partial/existing
-  versions and reads back every uploaded byte; it never overwrites or resumes.
+- Stage **only one explicit leaf** using a project-qualified Gradle task:
+  - For `ui-text`: `./gradlew :ui-text:publishWasmJsPublicationToForkStagingRepository -PforkVersion=<ver>`
+  - Gradle writes only to the task-local `build/fork-staging` repository; remote,
+    Maven Local, and unqualified multi-leaf staging are blocked.
+- Normalize and validate the exact leaf with:
+  `python3 publication.py prepare --leaf ui-text --version <ver>`.
+  The self-contained metadata must not redirect to an unpublished fork root and
+  prints the canonical 4-file sorted SHA-256 digests (`payloadSha256` and `files`).
+- Run the separate `binary-probe` build against `build/verified-maven` plus the
+  pinned `ui-wasm-js:1.11.1-kodex.f055e1ea6835` from GitHub Packages:
+  `./gradlew -p binary-probe -PuiForkVersion=1.11.1-kodex.f055e1ea6835 -PforkTextVersion=<ver> wasmJsBrowserTest`.
+  It resolves official `ui:1.11.1` and `ui-text:1.11.1` roots plus both fork
+  leaves, dynamically passes the resolved `ui-wasm-js` klib to `-Xfriend-modules`,
+  and executes all four strict accessibility regressions plus all
+  `PreparedTypefaceTest` browser probes.
+- Verify the product's optimized Wasm and browser acceptance, obtain independent
+  release authorization, and pin the verified 4-file sorted SHA-256 digests in
+  Kodex's `dependency-fix/scripts/compose.py` BEFORE pushing any gitlink that
+  triggers CI publication. `compose.py seal` aborts if rebuilt bytes diverge.
