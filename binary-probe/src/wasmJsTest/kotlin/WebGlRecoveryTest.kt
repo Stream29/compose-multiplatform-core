@@ -454,7 +454,7 @@ class WebGlRecoveryTest {
             try {
                 val initFrame = fixtureA.awaitNextPixelFrame()
                 fixtureA.assertMarkerPixels(initFrame, 240, 160, COLOR_ACCENT_0)
-                assertEquals(Density(1f, 1f), fixtureA.window.currentDensity)
+                assertEquals(Density(1f, 1f), fixtureA.window.currentDensity, "Initial DPR before loss")
                 val gl = fixtureA.requireWebGl2()
                 val ext = fixtureA.requireLoseContextExtension(gl)
                 val attachesBeforeLoss = fixtureA.window.attachAttemptCount
@@ -467,15 +467,14 @@ class WebGlRecoveryTest {
                     awaitCondition(5_000) {
                         fixtureA.window.currentSurfaceState == WebGlSurfaceState.ContextLost
                     }
-                    assertEquals(attachesBeforeLoss, fixtureA.window.attachAttemptCount)
-                    assertEquals(rendersBeforePreEventResize, fixtureA.window.sceneRenderCount)
+                    assertEquals(attachesBeforeLoss, fixtureA.window.attachAttemptCount, "Pre-event loss must block attach")
+                    assertEquals(rendersBeforePreEventResize, fixtureA.window.sceneRenderCount, "Pre-event loss must block render")
                 } finally {
                     invokeCleanup(restorePreEventLoss)
                 }
 
                 // Now trigger real WebGL loss and perform multiple conflicting rotation-style resizes + DPR 1.0 -> 2.0.
-                loseWebGlContext(ext)
-                awaitCondition(5_000) { glIsContextLost(gl) && fixtureA.window.currentSurfaceState == WebGlSurfaceState.ContextLost }
+                fixtureA.loseAndAwaitDispatch(gl, ext, "resize after pre-event loss")
 
                 val rendersDuringLossStart = fixtureA.window.sceneRenderCount
                 fixtureA.setContainerCssSize(160, 240)
@@ -491,16 +490,16 @@ class WebGlRecoveryTest {
                 assertEquals(rendersDuringLossStart, fixtureA.window.sceneRenderCount, "Zero scene renders allowed during ContextLost.")
 
                 // Restore: must commit ONLY the final box (280x180 @ DPR 2.0 => 560x360 backing).
+                val beforeRestore = fixtureA.latestPixelFrame?.renderSeq ?: initFrame.renderSeq
                 restoreWebGlContext(ext)
-                awaitCondition(5_000) {
+                val restored = fixtureA.awaitNextPixelFrame(5_000, beforeRestore, "DPR 2 restore") { frame ->
                     fixtureA.window.currentSurfaceState == WebGlSurfaceState.Ready &&
                         !fixtureA.window.hasActiveRecoveryCycle &&
-                        fixtureA.latestPixelFrame?.width == 560 &&
-                        fixtureA.latestPixelFrame?.height == 360
+                        frame.width == 560 && frame.height == 360
                 }
-                assertEquals(attachesBeforeLoss + 1, fixtureA.window.attachAttemptCount)
-                assertEquals(Density(2f, 1f), fixtureA.window.currentDensity)
-                fixtureA.assertMarkerPixels(requireNotNull(fixtureA.latestPixelFrame), 560, 360, COLOR_ACCENT_0)
+                assertEquals(attachesBeforeLoss + 1, fixtureA.window.attachAttemptCount, "Only the final box should attach")
+                assertEquals(Density(2f, 1f), fixtureA.window.currentDensity, "DPR after restoring the final box")
+                fixtureA.assertMarkerPixels(restored, 560, 360, COLOR_ACCENT_0)
 
                 // Verify touch pointer conversion AND WebDragAndDropManager use the updated DPR = 2.0 (not stale 1.0).
                 val rect = fixtureA.canvas.getBoundingClientRect()
@@ -529,11 +528,12 @@ class WebGlRecoveryTest {
                 assertNearFloat(90f, dragPositions.last().y, 1.5f, "Drag Y at DPR 2.0")
 
                 // Another resize after recovery continues working at DPR 2.0.
+                val beforeResize = requireNotNull(fixtureA.latestPixelFrame).renderSeq
                 fixtureA.setContainerCssSize(220, 150)
-                awaitCondition(5_000) {
-                    fixtureA.latestPixelFrame?.width == 440 && fixtureA.latestPixelFrame?.height == 300
+                val resized = fixtureA.awaitNextPixelFrame(5_000, beforeResize, "post-restore resize") {
+                    it.width == 440 && it.height == 300
                 }
-                fixtureA.assertMarkerPixels(requireNotNull(fixtureA.latestPixelFrame), 440, 300, COLOR_ACCENT_0)
+                fixtureA.assertMarkerPixels(resized, 440, 300, COLOR_ACCENT_0)
 
                 // Part B1: Healthy standalone ResizeObserver drag during active confirm cycle must render intermediate frames
                 // and complete confirm without starving or triggering 5s watchdog.
@@ -546,18 +546,19 @@ class WebGlRecoveryTest {
                     fixtureA.setContainerCssSize(w, 150)
                     awaitNextAnimationFrame()
                 }
-                awaitCondition(5_000) {
+                fixtureA.awaitNextPixelFrame(5_000, resized.renderSeq, "B1 ResizeObserver drag") { frame ->
                     !fixtureA.window.hasActiveRecoveryCycle &&
-                        fixtureA.latestPixelFrame?.width == 488 &&
-                        fixtureA.latestPixelFrame?.height == 300
+                        frame.width == 488 && frame.height == 300
                 }
                 assertTrue(
                     fixtureA.window.sceneRenderCount > rendersBeforeDrag + 1,
-                    "Continuous ResizeObserver drag must keep rendering intermediate frames.",
+                    "B1 must render intermediate frames: before=$rendersBeforeDrag, after=${fixtureA.window.sceneRenderCount}",
                 )
-                assertEquals(WebGlSurfaceState.Ready, fixtureA.window.currentSurfaceState)
-                assertEquals(0, fixtureA.failureEvents.size)
+                assertEquals(WebGlSurfaceState.Ready, fixtureA.window.currentSurfaceState, "B1 after drag")
+                assertEquals(0, fixtureA.failureEvents.size, "B1 renderer failures: ${fixtureA.failureEvents}")
                 fixtureA.assertNoUncaughtErrors()
+            } catch (failure: Throwable) {
+                fixtureA.reportFailure("lostResizeUsesLatestBox A/B1", failure)
             } finally {
                 fixtureA.dispose()
                 invokeCleanup(restoreDpr)
@@ -571,33 +572,48 @@ class WebGlRecoveryTest {
                 MarkerQuadrants(accentColor = accentState.value)
             }
             try {
-                manualState.emit(IntSize(220, 150))
+                val a = IntSize(220, 150)
+                val b = IntSize(260, 170)
+                manualState.emit(a)
                 val baseFrame = fixtureB.awaitNextPixelFrame()
                 fixtureB.assertMarkerPixels(baseFrame, 220, 150, COLOR_ACCENT_0)
                 val attachesBeforeRebound = fixtureB.window.attachAttemptCount
 
-                // Trigger frame F in flight, then rebound a -> b -> a and mutate state while postFrameSwapScheduled is active.
+                // Anchor the rebound to F's flush. Deliver B and A in one collector turn, then
+                // invalidate before the swap macrotask queued by B can run.
+                var reboundSeq: Long? = null
+                fixtureB.extraFrameHook = { gen, seq ->
+                    val frame = fixtureB.latestPixelFrame
+                    if (gen == baseFrame.generation && seq > baseFrame.renderSeq &&
+                        frame != null && frame.renderSeq == seq && rgbNear(frame.center, COLOR_ACCENT_1)
+                    ) {
+                        fixtureB.extraFrameHook = null
+                        manualState.emitBatch(listOf(b, a)) {
+                            reboundSeq = seq
+                            accentState.value = COLOR_ACCENT_2
+                            Snapshot.sendApplyNotifications()
+                        }
+                    }
+                }
                 accentState.value = COLOR_ACCENT_1
-                Snapshot.sendApplyNotifications()
-                manualState.emit(IntSize(260, 170))
-                delay(1) // allow collector to observe b while frame F is in flight or swap task queued
-                manualState.emit(IntSize(220, 150))
-                delay(1)
-                accentState.value = COLOR_ACCENT_2
                 Snapshot.sendApplyNotifications()
 
                 // Provide ZERO further input; dirty invalidation must still flush with accent == COLOR_ACCENT_2.
-                awaitCondition(5_000) {
-                    val f = fixtureB.latestPixelFrame
-                    f != null && f.width == 220 && f.height == 150 && rgbNear(f.center, COLOR_ACCENT_2)
+                val rebound = fixtureB.awaitNextPixelFrame(5_000, baseFrame.renderSeq, "B2 dirty rebound") { f ->
+                    val seq = reboundSeq
+                    seq != null && f.renderSeq > seq && f.width == 220 && f.height == 150 && rgbNear(f.center, COLOR_ACCENT_2)
                 }
+                assertEquals(listOf(a, b, a), manualState.collectedSizes, "B2 must deliver both B and A to the window in order")
                 assertEquals(
                     attachesBeforeRebound,
                     fixtureB.window.attachAttemptCount,
                     "a -> b -> a rebound must not trigger redundant attachTo.",
                 )
-                fixtureB.assertMarkerPixels(requireNotNull(fixtureB.latestPixelFrame), 220, 150, COLOR_ACCENT_2)
+                fixtureB.assertMarkerPixels(rebound, 220, 150, COLOR_ACCENT_2)
+                assertEquals(0, fixtureB.failureEvents.size, "B2 renderer failures: ${fixtureB.failureEvents}")
                 fixtureB.assertNoUncaughtErrors()
+            } catch (failure: Throwable) {
+                fixtureB.reportFailure("B2 collected=${manualState.collectedSizes}", failure)
             } finally {
                 fixtureB.dispose()
             }
@@ -620,89 +636,90 @@ class WebGlRecoveryTest {
                 val initFrame = fixture.awaitNextPixelFrame()
                 fixture.assertMarkerPixels(initFrame, 240, 160, COLOR_ACCENT_0)
                 val gl = fixture.requireWebGl2()
-                val ext = fixture.requireLoseContextExtension(gl)
                 val attachesAtStart = fixture.window.attachAttemptCount
+                val lifecycle = assertNotNull(observedLifecycle, "Expected LocalLifecycleOwner on the initial frame")
+
+                suspend fun checkRedraw(stage: String, expectedAttaches: Int, trigger: () -> Unit) {
+                    val rendersBefore = fixture.window.sceneRenderCount
+                    val previousSeq = requireNotNull(fixture.latestPixelFrame).renderSeq
+                    trigger()
+                    val frame = fixture.awaitNextPixelFrame(5_000, previousSeq, stage) {
+                        fixture.window.sceneRenderCount > rendersBefore &&
+                            fixture.window.currentSurfaceState == WebGlSurfaceState.Ready &&
+                            !fixture.window.hasActiveRecoveryCycle
+                    }
+                    assertEquals(expectedAttaches, fixture.window.attachAttemptCount, "$stage: unexpected rebuild count")
+                    fixture.assertMarkerPixels(frame, 240, 160, COLOR_ACCENT_0)
+                }
 
                 // 1. Healthy document visibilitychange hidden -> visible forces redraw & bounded confirm with zero rebuild.
                 simulatedVisibility = "hidden"
                 dispatchSimpleEvent(document, "visibilitychange")
-                assertEquals(Lifecycle.State.CREATED, requireNotNull(observedLifecycle).currentState)
+                assertEquals(Lifecycle.State.CREATED, lifecycle.currentState, "visibilitychange(hidden) must stop lifecycle")
 
-                val rendersBeforeVisible = fixture.window.sceneRenderCount
-                simulatedVisibility = "visible"
-                dispatchSimpleEvent(document, "visibilitychange")
-                assertEquals(Lifecycle.State.STARTED, requireNotNull(observedLifecycle).currentState)
-                assertTrue(fixture.window.hasActiveRecoveryCycle, "visibilitychange(visible) must start bounded confirm.")
-                awaitCondition(5_000) {
-                    fixture.window.sceneRenderCount > rendersBeforeVisible &&
-                        !fixture.window.hasActiveRecoveryCycle
+                checkRedraw("healthy visibility wake", attachesAtStart) {
+                    simulatedVisibility = "visible"
+                    dispatchSimpleEvent(document, "visibilitychange")
+                    assertEquals(Lifecycle.State.STARTED, lifecycle.currentState, "visibilitychange(visible) must start lifecycle")
+                    assertTrue(fixture.window.hasActiveRecoveryCycle, "visibilitychange(visible) must start bounded confirm.")
                 }
-                assertEquals(attachesAtStart, fixture.window.attachAttemptCount, "Healthy visibility wake must not rebuild.")
-                fixture.assertMarkerPixels(requireNotNull(fixture.latestPixelFrame), 240, 160, COLOR_ACCENT_0)
 
                 // 2. Healthy pageshow with persisted = false and persisted = true.
                 for (persisted in listOf(false, true)) {
                     dispatchPageTransition(window, "pagehide", persisted)
-                    val rendersBeforeShow = fixture.window.sceneRenderCount
-                    dispatchPageTransition(window, "pageshow", persisted)
-                    awaitCondition(5_000) {
-                        fixture.window.sceneRenderCount > rendersBeforeShow &&
-                            !fixture.window.hasActiveRecoveryCycle
+                    checkRedraw("healthy pageshow(persisted=$persisted)", attachesAtStart) {
+                        dispatchPageTransition(window, "pageshow", persisted)
                     }
-                    assertEquals(attachesAtStart, fixture.window.attachAttemptCount, "Healthy pageshow(persisted=$persisted) must not rebuild.")
-                    fixture.assertMarkerPixels(requireNotNull(fixture.latestPixelFrame), 240, 160, COLOR_ACCENT_0)
                 }
 
                 // 3. Restoring -> Ready hidden BEFORE confirmRaf completes, then back to visible: must re-arm & succeed.
-                var hidBeforeConfirm = false
-                fixture.extraFrameHook = { _, _ ->
-                    if (!hidBeforeConfirm &&
+                val ext = fixture.requireLoseContextExtension(gl)
+                fixture.loseAndAwaitDispatch(gl, ext, "visible loss before confirm")
+                val beforeRestore = requireNotNull(fixture.latestPixelFrame).renderSeq
+                var hiddenSeq: Long? = null
+                fixture.extraFrameHook = { gen, seq ->
+                    if (gen == fixture.window.currentSurfaceGeneration && seq > beforeRestore &&
+                        fixture.latestPixelFrame?.renderSeq == seq &&
                         fixture.window.currentSurfaceState == WebGlSurfaceState.Ready &&
                         fixture.window.hasActiveRecoveryCycle
                     ) {
-                        hidBeforeConfirm = true
+                        fixture.extraFrameHook = null
+                        hiddenSeq = seq
                         simulatedVisibility = "hidden"
                         dispatchSimpleEvent(document, "visibilitychange")
                     }
                 }
-                loseWebGlContext(ext)
-                awaitCondition(5_000) { fixture.window.currentSurfaceState == WebGlSurfaceState.ContextLost }
                 restoreWebGlContext(ext)
-                awaitCondition(5_000) { hidBeforeConfirm }
-                fixture.extraFrameHook = null
+                val hiddenFrame = fixture.awaitNextPixelFrame(5_000, beforeRestore, "hide before confirm") {
+                    it.renderSeq == hiddenSeq
+                }
+                fixture.assertMarkerPixels(hiddenFrame, 240, 160, COLOR_ACCENT_0)
                 delay(250)
                 assertTrue(fixture.window.hasActiveRecoveryCycle, "Cycle must remain paused while hidden.")
-                assertEquals(WebGlSurfaceState.Ready, fixture.window.currentSurfaceState)
+                assertEquals(WebGlSurfaceState.Ready, fixture.window.currentSurfaceState, "Restored surface while hidden")
 
-                simulatedVisibility = "visible"
-                dispatchSimpleEvent(document, "visibilitychange")
-                awaitCondition(5_000) {
-                    !fixture.window.hasActiveRecoveryCycle &&
-                        fixture.window.currentSurfaceState == WebGlSurfaceState.Ready
+                checkRedraw("resume paused confirm", attachesAtStart + 1) {
+                    simulatedVisibility = "visible"
+                    dispatchSimpleEvent(document, "visibilitychange")
                 }
-                fixture.assertMarkerPixels(requireNotNull(fixture.latestPixelFrame), 240, 160, COLOR_ACCENT_0)
 
                 // 4. Wake while already lost (with hidden pause preserving budget & missed-event detection).
                 simulatedVisibility = "hidden"
                 dispatchSimpleEvent(document, "visibilitychange")
-                loseWebGlContext(ext)
-                delay(500) // hidden time must NOT consume budget or fail
-                assertEquals(0, fixture.failureEvents.size)
-
-                simulatedVisibility = "visible"
-                dispatchSimpleEvent(document, "visibilitychange")
-                awaitCondition(5_000) {
-                    fixture.window.currentSurfaceState == WebGlSurfaceState.ContextLost &&
-                        fixture.window.hasActiveRecoveryCycle
+                val hiddenExt = fixture.requireLoseContextExtension(gl)
+                fixture.loseAndAwaitDispatch(gl, hiddenExt, "wake while lost") {
+                    delay(500) // hidden time must NOT consume budget or fail
+                    assertEquals(0, fixture.failureEvents.size, "Hidden loss failures: ${fixture.failureEvents}")
+                    simulatedVisibility = "visible"
+                    dispatchSimpleEvent(document, "visibilitychange")
                 }
-                restoreWebGlContext(ext)
-                awaitCondition(5_000) {
-                    fixture.window.currentSurfaceState == WebGlSurfaceState.Ready &&
-                        !fixture.window.hasActiveRecoveryCycle
+                checkRedraw("restore after hidden loss", attachesAtStart + 2) {
+                    restoreWebGlContext(hiddenExt)
                 }
-                fixture.assertMarkerPixels(requireNotNull(fixture.latestPixelFrame), 240, 160, COLOR_ACCENT_0)
                 fixture.assertNoUncaughtErrors()
-                assertEquals(0, fixture.failureEvents.size)
+                assertEquals(0, fixture.failureEvents.size, "Visibility renderer failures: ${fixture.failureEvents}")
+            } catch (failure: Throwable) {
+                fixture.reportFailure("visibleAndPageShowRedraw visibility=$simulatedVisibility lifecycle=${observedLifecycle?.currentState}", failure)
             } finally {
                 fixture.dispose()
                 invokeCleanup(restoreVisibility)
@@ -1167,19 +1184,25 @@ private data class FailureEventRecord(
 )
 
 private class ManualWindowState : ComposeWindowState {
-    private val channel = Channel<IntSize>(Channel.CONFLATED)
+    private class Batch(val sizes: List<IntSize>, val afterCollect: () -> Unit)
+    private val channel = Channel<Batch>(Channel.UNLIMITED)
     override val globalEvents = EventTargetListener(window)
-    var collectedCount: Int = 0
-        private set
+    val collectedSizes = mutableListOf<IntSize>()
+    val collectedCount: Int get() = collectedSizes.size
 
-    fun emit(size: IntSize) {
-        channel.trySend(size)
+    fun emit(size: IntSize) = emitBatch(listOf(size)) {}
+
+    fun emitBatch(sizes: List<IntSize>, afterCollect: () -> Unit) {
+        channel.trySend(Batch(sizes, afterCollect)).getOrThrow()
     }
 
     override fun sizeFlow(): Flow<IntSize> = kotlinx.coroutines.flow.flow {
-        channel.receiveAsFlow().collect { value ->
-            collectedCount++
-            emit(value)
+        channel.receiveAsFlow().collect { batch ->
+            for (size in batch.sizes) {
+                emit(size)
+                collectedSizes += size
+            }
+            batch.afterCollect()
         }
     }
 }
@@ -1215,13 +1238,45 @@ private class WebGlWindowFixture private constructor(
         return ext
     }
 
-    suspend fun awaitNextPixelFrame(timeoutMs: Long = 10_000): CapturedFramePixels {
-        val prevSeq = latestPixelFrame?.renderSeq ?: -1L
-        awaitCondition(timeoutMs) {
+    suspend fun loseAndAwaitDispatch(gl: JsAny, ext: JsAny, stage: String, afterLoss: suspend () -> Unit = {}) {
+        var lost: Event? = null
+        val cleanup = addBubbleListener(canvas, "webglcontextlost") { event -> lost = event }
+        try {
+            loseWebGlContext(ext)
+            afterLoss()
+            // Polling can detect a loss before Chrome dispatches the event. currentTarget
+            // is cleared when dispatch ends; only then is restoreContext() permitted.
+            awaitCondition(5_000, { "$stage: lost=${lost != null}, prevented=${lost?.defaultPrevented}, glLost=${glIsContextLost(gl)}" }) {
+                lost != null && lost.currentTarget == null && glIsContextLost(gl) &&
+                    window.currentSurfaceState == WebGlSurfaceState.ContextLost && window.hasActiveRecoveryCycle
+            }
+            assertTrue(lost?.defaultPrevented == true, "$stage: webglcontextlost was not defaultPrevented")
+        } finally {
+            invokeCleanup(cleanup)
+        }
+    }
+
+    suspend fun awaitNextPixelFrame(
+        timeoutMs: Long = 10_000,
+        prevSeq: Long = latestPixelFrame?.renderSeq ?: -1L,
+        stage: String = "initial frame",
+        accept: (CapturedFramePixels) -> Boolean = { true },
+    ): CapturedFramePixels {
+        awaitCondition(timeoutMs, { "$stage: expected current generation and renderSeq > $prevSeq" }) {
             val f = latestPixelFrame
-            f != null && f.renderSeq > prevSeq
+            f != null && f.generation == window.currentSurfaceGeneration && f.renderSeq > prevSeq && accept(f)
         }
         return requireNotNull(latestPixelFrame)
+    }
+
+    fun reportFailure(stage: String, failure: Throwable): Nothing {
+        // Karma can surface Wasm assertion failures as just "AssertionError".
+        println(
+            "$stage: ${failure.message}; state=${window.currentSurfaceState}, generation=${window.currentSurfaceGeneration}, " +
+                "active=${window.hasActiveRecoveryCycle}, renders=${window.sceneRenderCount}, attaches=${window.attachAttemptCount}, " +
+                "last=$latestPixelFrame, failures=$failureEvents, errors=$uncaughtErrors",
+        )
+        throw failure
     }
 
     fun assertMarkerPixels(
@@ -1402,11 +1457,16 @@ private suspend fun awaitSkikoReady() {
     withTimeout(15_000) { ready.await() }
 }
 
-private suspend fun awaitCondition(timeoutMs: Long, predicate: () -> Boolean) {
-    withTimeout(timeoutMs) {
-        while (!predicate()) {
-            delay(16)
+private suspend fun awaitCondition(timeoutMs: Long, diagnostic: (() -> String)? = null, predicate: () -> Boolean) {
+    try {
+        withTimeout(timeoutMs) {
+            while (!predicate()) {
+                delay(16)
+            }
         }
+    } catch (failure: kotlinx.coroutines.TimeoutCancellationException) {
+        if (diagnostic != null) println("Timed out after ${timeoutMs}ms: ${diagnostic()}")
+        throw failure
     }
 }
 
