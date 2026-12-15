@@ -18,10 +18,12 @@ LEAVES = {
         "patches": (
             ("semantics.patch", "ce90975d198b6a09e1633edbb0b886cdd805ca63de96038c59064a51d1013982"),
             ("webgl-recovery.patch", "fbb9576972af1adae40dcf145705c53d76c4d1212585592ce298bc3cd0afb601"),
+            ("web-focus-hygiene.patch", "741c62938f1f9ba37e9d416b75e7ec58803caca8dac587c8e95a7b297f8079cb"),
         ),
         "patchedSources": (
             ("/ComposeWebSemanticsListener.kt", "ee47fa5d840930be2b3bc9ef30293caa774a872d930c4eb9c9a4496b667f84df"),
-            ("/ComposeWindowInternal.web.kt", "8c53fd8460dd267455b6c18979b76cfff270c3d97f61b58eb3e390422b65ed05"),
+            ("/ComposeWindowInternal.web.kt", "c8a8cb0dbcfefb786440c998b1a781e39ee35644189a8a5ffe379ff2b55bd339"),
+            ("/BackingDomInput.kt", "1e00f28243befb08a249f49a2b8404a6270439747d76d3193b7e3e96f022c1d2"),
             ("/WebDragAndDropManager.kt", "dba2ca460e2562fdb3d24ca9cc35cc6ea94ff541c30615d105fedcd0b9713904"),
         ),
         "noticeDir": "META-INF/androidx/compose/ui/ui",
