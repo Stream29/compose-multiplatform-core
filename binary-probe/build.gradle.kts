@@ -60,7 +60,7 @@ kotlin {
                 kotlin.exclude("PreparedTypefaceTest.kt")
             }
             if (textForkVersion != null) {
-                kotlin.exclude("WebGlRecoveryTest.kt")
+                kotlin.exclude("WebGlRecoveryTest.kt", "WebFocusHygieneTest.kt")
             }
             dependencies { implementation("org.jetbrains.skiko:skiko-js-wasm-runtime:0.144.6") }
         }

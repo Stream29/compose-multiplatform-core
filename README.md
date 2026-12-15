@@ -10,13 +10,19 @@
   - Root project `:` (`org.jetbrains.compose.ui:ui-wasm-js`): narrow patches
     `semantics.patch` (repairing browser semantics owner reattachment, disabled
     state, explicit control roles, and checked/selected state against
-    `ComposeWebSemanticsListener.kt`) and `webgl-recovery.patch` (adding the
+    `ComposeWebSemanticsListener.kt`), `webgl-recovery.patch` (adding the
     fourth-plane WebGL surface recovery state machine, dynamic `() -> Density`,
     single-flight independent-task resize swap, FIFO barrier rAF on
     `ContextLost -> Restoring`, foreground `document` `visibilitychange`/
     `pageshow` redraw confirmation, revocable `ResizeObserver`/media listeners,
     and structured `compose-web-renderer-failed` CustomEvent across
-    `ComposeWindowInternal.web.kt` and `WebDragAndDropManager.kt`). Publishes
+    `ComposeWindowInternal.web.kt` and `WebDragAndDropManager.kt`), then
+    `web-focus-hygiene.patch`. The latter releases the temporary clipboard
+    textarea after dispatch or a 150 ms fallback in `ComposeWindowInternal.web.kt`.
+    `BackingDomInput.kt` cancels stale focus retries on blur or disposal while
+    retaining the iOS focus retry. Neither path takes focus from another editor;
+    focus returns only to the owning canvas in a visible, focused document.
+    Publishes
     the exact 5-file closure (`.pom`, `.module`, `.klib`, `-sources.jar`,
     `-kotlin_resources.kotlin_resources.zip`, with
     `unique_name=org.jetbrains.compose.ui\:ui` and `-Xklib-relative-path-base`
@@ -42,14 +48,18 @@
 
 - Pass the exact clean source commit's version through `-PforkVersion`.
 - Stage **only one explicit leaf** using a project-qualified Gradle task:
+  - For `ui`: `./gradlew :publishWasmJsPublicationToForkStagingRepository -PforkVersion=<ver>`
   - For `ui-text`: `./gradlew :ui-text:publishWasmJsPublicationToForkStagingRepository -PforkVersion=<ver>`
   - Gradle writes only to the task-local `build/fork-staging` repository; remote,
     Maven Local, and unqualified multi-leaf staging are blocked.
 - Normalize and validate the exact leaf with:
-  `python3 publication.py prepare --leaf ui-text --version <ver>`.
+  `python3 publication.py prepare --leaf <ui|ui-text> --version <ver>`.
   The self-contained metadata must not redirect to an unpublished fork root and
-  prints the canonical 4-file sorted SHA-256 digests (`payloadSha256` and `files`).
-- Run the separate `binary-probe` build against `build/verified-maven` plus the
+  prints the canonical sorted SHA-256 digests (`payloadSha256` and `files`).
+- For `ui`, run `./gradlew -p binary-probe -PuiForkVersion=<ver> wasmJsBrowserTest`
+  against `build/verified-maven` and the pinned UI Text leaf. Require all 21
+  probes: 4 accessibility, 5 PreparedTypeface, 7 WebGL and 5 DOM focus cases.
+- For `ui-text`, run the separate `binary-probe` build against `build/verified-maven` plus the
   pinned `ui-wasm-js:1.11.1-kodex.f055e1ea6835` from GitHub Packages:
   `./gradlew -p binary-probe -PuiForkVersion=1.11.1-kodex.f055e1ea6835 -PforkTextVersion=<ver> wasmJsBrowserTest`.
   It resolves official `ui:1.11.1` and `ui-text:1.11.1` roots plus both fork
@@ -57,6 +67,6 @@
   and executes all four strict accessibility regressions plus all
   `PreparedTypefaceTest` browser probes.
 - Verify the product's optimized Wasm and browser acceptance, obtain independent
-  release authorization, and pin the verified 4-file sorted SHA-256 digests in
+  release authorization, and pin the verified leaf's sorted SHA-256 digests in
   Kodex's `dependency-fix/scripts/compose.py` BEFORE pushing any gitlink that
   triggers CI publication. `compose.py seal` aborts if rebuilt bytes diverge.

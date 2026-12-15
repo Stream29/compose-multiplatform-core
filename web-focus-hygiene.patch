@@ -1,0 +1,218 @@
+--- upstream/webMain/androidx/compose/ui/window/ComposeWindowInternal.web.kt
++++ patched/webMain/androidx/compose/ui/window/ComposeWindowInternal.web.kt
+@@ -350,5 +350,9 @@
+     private var activeTouchOffset: Offset? = null
+ 
+-    private val clipTarget = clipTargetElement(canvas)
++    private val clipTarget = clipTargetElement()
++    private val clipEvents = EventTargetListener(clipTarget)
++    private var clipGeneration = 0L
++    private var clipReturnRafId: Int? = null
++    private var clipFallbackTimerId: Int? = null
+ 
+     private val platformContext: PlatformContext =
+@@ -498,5 +502,5 @@
+     private fun processClipKeyDown(keyEvent: KeyEvent) {
+         val mod = if (isMacOS) keyEvent.isMetaPressed else keyEvent.isCtrlPressed
+-        if (!mod) return
++        if (!mod || isDisposed) return
+         if (keyEvent.key == Key.C || keyEvent.key == Key.V || keyEvent.key == Key.X) {
+             // A browser is about to dispatch a Clipboard Event.
+@@ -504,10 +508,44 @@
+             // so let it dispatch the event to clipTarget (text area).
+             // By focusing on it, we let a browser dispatch the event to it.
+-            layerRoot.appendChild(clipTarget)
++            val gen = ++clipGeneration
++            cancelClipReturn()
++            if (clipTarget.parentNode !== layerRoot) layerRoot.appendChild(clipTarget)
++            // Clipboard dispatch may be suppressed. Arm before focus, which can fire listeners.
++            clipFallbackTimerId = scheduleTimeoutMs(150) { finishClipTarget(gen) }
+             focusExt(clipTarget, true)
+         }
+     }
+ 
++    private fun cancelClipReturn() {
++        clipReturnRafId?.let(::cancelAnimationFrameId)
++        clipReturnRafId = null
++        clipFallbackTimerId?.let(::cancelTimeoutMs)
++        clipFallbackTimerId = null
++    }
++
++    private fun finishClipTarget(gen: Long) {
++        if (isDisposed || gen != clipGeneration) return
++        clipReturnRafId = null
++        clipFallbackTimerId = null
++        val stillOwnsFocus = clipTarget.isConnected && clipTarget.isFocused()
++        clipTarget.remove()
++        if (stillOwnsFocus && !isDisposed && gen == clipGeneration &&
++            document.hasFocus() && isVisibleAndActive() && canvas.isConnected
++        ) {
++            focusExt(canvas, true)
++        }
++    }
++
+     private fun initEvents(canvas: HTMLCanvasElement) {
++        // Clipboard contents are handled separately by rememberClipboardEventsHandler.
++        for (type in listOf("copy", "cut", "paste")) {
++            clipEvents.addDisposableEvent(type) {
++                if (isDisposed || clipFallbackTimerId == null) return@addDisposableEvent
++                val gen = clipGeneration
++                cancelClipReturn()
++                clipReturnRafId = window.requestAnimationFrame { finishClipTarget(gen) }
++            }
++        }
++
+         canvasEvents.addDisposableEvent("webglcontextlost", passive = false) { event ->
+             event.preventDefault()
+@@ -1461,4 +1499,8 @@
+         if (isDisposed) return
+         isDisposed = true
++        clipGeneration++
++        cancelClipReturn()
++        clipEvents.dispose()
++        clipTarget.remove()
+         surfaceState = WebGlSurfaceState.Disposed
+         surfaceGeneration++
+@@ -1769,5 +1811,5 @@
+ 
+ //https://developer.mozilla.org/en-US/docs/Web/API/Document/visibilityState
+-private fun documentIsVisible(): Boolean = js("document.visibilityState === 'visible'")
++internal fun documentIsVisible(): Boolean = js("document.visibilityState === 'visible'")
+ 
+ // In K/JS target, an application can't start right away. We should wait until skiko.wasm is ready.
+@@ -1818,8 +1860,8 @@
+ /**
+  * The purpose of the clipTarget element is to briefly steal the focus to let the browser dispatch
+- * ClipboardEvent to it. Then it returns the focus to the canvas.
++ * ClipboardEvent to it. ComposeWindow owns its removal and conditional focus return.
+  */
+-private fun clipTargetElement(canvas: HTMLCanvasElement): HTMLTextAreaElement {
+-    val clipTarget = (document.createElement("textarea") as HTMLTextAreaElement).apply {
++private fun clipTargetElement(): HTMLTextAreaElement =
++    (document.createElement("textarea") as HTMLTextAreaElement).apply {
+         tabIndex = -1
+         setAttribute("aria-hidden", "true")
+@@ -1831,20 +1873,4 @@
+         style.height = "1px"
+     }
+-
+-    val clipEventListener: (Event) -> Unit = { _ ->
+-        window.requestAnimationFrame {
+-            focusExt(canvas, true)
+-            clipTarget.remove()
+-        }
+-    }
+-
+-    // Here just return the focus to canvas.
+-    // For the actual event handling see rememberClipboardEventsHandler implementations.
+-    clipTarget.addEventListener("copy", clipEventListener)
+-    clipTarget.addEventListener("cut", clipEventListener)
+-    clipTarget.addEventListener("paste", clipEventListener)
+-
+-    return clipTarget
+-}
+ 
+ // strings checks are faster on a JS side
+@@ -1884,15 +1910,11 @@
+     }
+ 
+-private fun Element.isFocused(): Boolean {
+-    val activeElement = when {
+-        document.activeElement?.shadowRoot != null -> (document.activeElement?.shadowRoot as? ShadowRootExt)?.activeElement
+-        else -> document.activeElement
+-    }
+-
+-    if (activeElement == null) {
+-        return false
+-    }
+-
+-    return activeElement == this
++private fun Element.isFocused(): Boolean = deepActiveElement() === this
++
++internal fun deepActiveElement(): Element? {
++    var active = document.activeElement
++    while (true) {
++        active = (active?.shadowRoot as? ShadowRootExt)?.activeElement ?: return active
++    }
+ }
+ 
+--- upstream/webMain/androidx/compose/ui/platform/BackingDomInput.kt
++++ patched/webMain/androidx/compose/ui/platform/BackingDomInput.kt
+@@ -18,10 +18,15 @@
+ 
+ import androidx.compose.ui.input.key.KeyEvent
++import androidx.compose.ui.internal.focusExt
+ import androidx.compose.ui.text.TextLayoutResult
+ import androidx.compose.ui.text.input.EditCommand
+ import androidx.compose.ui.text.input.ImeOptions
+ import androidx.compose.ui.text.input.TextFieldValue
++import androidx.compose.ui.window.deepActiveElement
++import androidx.compose.ui.window.documentIsVisible
+ import kotlin.js.js
++import kotlinx.browser.document
+ import kotlinx.browser.window
++import org.w3c.dom.HTMLCanvasElement
+ import org.w3c.dom.HTMLElement
+ 
+@@ -58,4 +63,15 @@
+ 
+     internal val backingElement = inputStrategy.htmlInput
++    private var disposed = false
++    private var blurred = false
++    private var focusRafId: Int? = null
++
++    // ComposeViewport places its canvas and backing input directly under the same layer root.
++    private fun localCanvas() = inputContainer.querySelector(":scope > canvas") as? HTMLCanvasElement
++
++    private fun cancelFocusFrame() {
++        focusRafId?.let { window.cancelAnimationFrame(it) }
++        focusRafId = null
++    }
+ 
+     fun register() {
+@@ -65,14 +81,26 @@
+ 
+     fun focus() {
++        if (disposed) return
++        blurred = false
++        cancelFocusFrame()
+         // we focus twice to be sure that ios and non-ios browser both manage to focus
+         // see https://youtrack.jetbrains.com/issue/CMP-8013
+         // and https://youtrack.jetbrains.com/issue/CMP-7836/
+         backingElement.focus()
+-        window.requestAnimationFrame {
+-            backingElement.focus()
++        if (disposed || blurred || focusRafId != null) return
++        focusRafId = window.requestAnimationFrame {
++            focusRafId = null
++            if (!disposed && !blurred && backingElement.isConnected && documentIsVisible()) {
++                val active = deepActiveElement()
++                if (active == null || active === backingElement || active === document.body || active === localCanvas()) {
++                    backingElement.focus()
++                }
++            }
+         }
+     }
+ 
+     fun blur() {
++        blurred = true
++        cancelFocusFrame()
+         backingElement.blur()
+     }
+@@ -93,6 +121,16 @@
+ 
+     fun dispose() {
++        if (disposed) return
++        disposed = true
++        cancelFocusFrame()
++        val hadFocus = backingElement.isConnected && deepActiveElement() === backingElement
+         inputStrategy.dispose()
+         backingElement.remove()
++        if (hadFocus && document.hasFocus() && documentIsVisible()) {
++            val active = deepActiveElement()
++            if (active == null || active === document.body || active === document.documentElement) {
++                localCanvas()?.takeIf { it.isConnected }?.let { focusExt(it, true) }
++            }
++        }
+     }
+ }

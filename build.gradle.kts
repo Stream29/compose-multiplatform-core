@@ -42,8 +42,8 @@ publishing {
     }
     publications.withType<MavenPublication>().configureEach {
         pom {
-            name.set("Compose UI Wasm — Kodex accessibility and WebGL recovery repair")
-            description.set("Compose UI 1.11.1 with the pinned Kodex browser semantics, dynamic density, and WebGL recovery repairs.")
+            name.set("Compose UI Wasm — Kodex accessibility, WebGL recovery and focus repairs")
+            description.set("Compose UI 1.11.1 with the pinned Kodex browser semantics, dynamic density, WebGL recovery and DOM focus repairs.")
             url.set("https://github.com/Stream29/compose-multiplatform-core/tree/kodex-ui-wasm")
             licenses {
                 license {
@@ -77,6 +77,10 @@ abstract class PrepareComposeUi : DefaultTask() {
     @get:InputFile
     @get:PathSensitive(PathSensitivity.NONE)
     abstract val webglRecoveryPatch: RegularFileProperty
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val webFocusHygienePatch: RegularFileProperty
 
     @get:OutputDirectory
     abstract val destination: DirectoryProperty
@@ -160,54 +164,76 @@ abstract class PrepareComposeUi : DefaultTask() {
         }
         listenerSource.writeBytes(listenerPatched)
 
-        val webglPatchFile = webglRecoveryPatch.get().asFile
-        check(hash(webglPatchFile.readBytes()) == "fbb9576972af1adae40dcf145705c53d76c4d1212585592ce298bc3cd0afb601") {
-            "Unexpected webgl-recovery.patch digest."
-        }
-        val expectedTargets = mapOf(
-            "webMain/androidx/compose/ui/window/ComposeWindowInternal.web.kt" to Pair(
+        val windowPath = "webMain/androidx/compose/ui/window/ComposeWindowInternal.web.kt"
+        val recoveredWindowSha = "8c53fd8460dd267455b6c18979b76cfff270c3d97f61b58eb3e390422b65ed05"
+        applyWebPatch(
+            webglRecoveryPatch.get().asFile,
+            "fbb9576972af1adae40dcf145705c53d76c4d1212585592ce298bc3cd0afb601",
+            windowPath to Pair(
                 "a0d71a5f5435552fc218b800d6054dd82636ec97082eab702240d2acb2c0014b",
-                "8c53fd8460dd267455b6c18979b76cfff270c3d97f61b58eb3e390422b65ed05",
+                recoveredWindowSha,
             ),
             "webMain/androidx/compose/ui/draganddrop/WebDragAndDropManager.kt" to Pair(
                 "0003089006e353f35bc35c0a46ddea3705e8ebaf05db22fd84a0362b5f9d3f74",
                 "dba2ca460e2562fdb3d24ca9cc35cc6ea94ff541c30615d105fedcd0b9713904",
             ),
         )
-        val webglLines = webglPatchFile.readLines()
+        applyWebPatch(
+            webFocusHygienePatch.get().asFile,
+            "741c62938f1f9ba37e9d416b75e7ec58803caca8dac587c8e95a7b297f8079cb",
+            windowPath to Pair(
+                recoveredWindowSha,
+                "c8a8cb0dbcfefb786440c998b1a781e39ee35644189a8a5ffe379ff2b55bd339",
+            ),
+            "webMain/androidx/compose/ui/platform/BackingDomInput.kt" to Pair(
+                "d0ff86f4dd2120d11a1405a829cce4afff39331d94a89ba3c08d15edc0b2beb9",
+                "1e00f28243befb08a249f49a2b8404a6270439747d76d3193b7e3e96f022c1d2",
+            ),
+        )
+    }
+
+    private fun applyWebPatch(
+        patch: File,
+        expectedDigest: String,
+        vararg targets: Pair<String, Pair<String, String>>,
+    ) {
+        val label = patch.name
+        check(hash(patch.readBytes()) == expectedDigest) { "Unexpected $label digest." }
+        val expectedTargets = mapOf(*targets)
+        val lines = patch.readLines()
         val appliedTargets = mutableSetOf<String>()
         var idx = 0
-        while (idx < webglLines.size) {
-            val fromLine = webglLines[idx++]
-            check(idx < webglLines.size) { "Incomplete file header in webgl-recovery.patch." }
-            val toLine = webglLines[idx++]
+        while (idx < lines.size) {
+            val fromLine = lines[idx++]
+            check(idx < lines.size) { "Incomplete file header in $label." }
+            val toLine = lines[idx++]
             check(fromLine.startsWith("--- upstream/") && toLine.startsWith("+++ patched/")) {
-                "Unexpected file header in webgl-recovery.patch: $fromLine / $toLine"
+                "Unexpected file header in $label: $fromLine / $toLine"
             }
             val relPath = fromLine.removePrefix("--- upstream/")
             check(toLine.removePrefix("+++ patched/") == relPath) {
-                "Mismatched target path in webgl-recovery.patch: $relPath"
+                "Mismatched target path in $label: $relPath"
             }
             val (expectedOrigSha, expectedPatchedSha) = checkNotNull(expectedTargets[relPath]) {
-                "Unexpected target file in webgl-recovery.patch: $relPath"
+                "Unexpected target file in $label: $relPath"
             }
-            check(appliedTargets.add(relPath)) { "Duplicate target in webgl-recovery.patch: $relPath" }
+            check(appliedTargets.add(relPath)) { "Duplicate target in $label: $relPath" }
             val hunkStart = idx
-            while (idx < webglLines.size && !webglLines[idx].startsWith("--- upstream/")) {
+            while (idx < lines.size && !lines[idx].startsWith("--- upstream/")) {
                 idx++
             }
             val targetFile = destination.file(relPath).get().asFile
             check(hash(targetFile.readBytes()) == expectedOrigSha) {
-                "Unexpected upstream $relPath."
+                "Unexpected input to $label: $relPath."
             }
-            val patchedBytes = applyUnifiedHunks(targetFile.readLines(), webglLines.subList(hunkStart, idx), relPath)
+            val patchedBytes = applyUnifiedHunks(targetFile.readLines(), lines.subList(hunkStart, idx), relPath)
             check(hash(patchedBytes) == expectedPatchedSha) {
-                "Unexpected patched $relPath."
+                "Unexpected output from $label: $relPath."
             }
             targetFile.writeBytes(patchedBytes)
         }
         check(appliedTargets == expectedTargets.keys) {
-            "webgl-recovery.patch did not patch all expected files: $appliedTargets"
+            "$label did not patch all expected files: $appliedTargets"
         }
     }
 }
@@ -225,6 +251,7 @@ val prepareComposeUi = tasks.register<PrepareComposeUi>("prepareComposeUi") {
     upstreamArchive.set(layout.file(upstreamSources.elements.map { it.single().asFile }))
     compatibilityPatch.set(layout.projectDirectory.file("semantics.patch"))
     webglRecoveryPatch.set(layout.projectDirectory.file("webgl-recovery.patch"))
+    webFocusHygienePatch.set(layout.projectDirectory.file("web-focus-hygiene.patch"))
     destination.set(layout.buildDirectory.dir("generated/upstream"))
 }
 
